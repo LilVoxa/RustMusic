@@ -2706,6 +2706,8 @@ fn what_was_heard_shows_on_the_home_page_until_it_is_cleared() {
     assert!(harness.query_by_label("Recently Played").is_none());
 }
 
+// On macOS the window keeps the system's own buttons, which no dialog covers.
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn the_window_can_be_closed_while_a_dialog_is_open() {
     let (_fixture, mut harness, _log) = loaded();
