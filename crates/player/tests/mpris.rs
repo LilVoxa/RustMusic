@@ -93,7 +93,7 @@ fn the_player_is_an_mpris_player_and_play_pause_reaches_playback() {
         ..FileInfo::default()
     };
     let track = track_from(Path::new("/music/polar-night.flac"), 1, &info);
-    playback.play_list(vec![track], 0);
+    playback.play_list(vec![Arc::new(track)], 0);
     controls.publish(NowPlaying::of(&playback).as_ref());
     wait("the playing state", || {
         player

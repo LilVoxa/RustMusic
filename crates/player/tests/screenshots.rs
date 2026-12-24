@@ -644,12 +644,12 @@ fn show_discord_section(harness: &mut Harness<'_, PlayerApp>) {
 
 // ----- Flacora -----
 
-/// Opens a section of Flacora's page (the sidebar has a Settings button too: Flacora's tab
-/// comes after it).
+/// Opens a section of Flacora's page (the sidebar has a Settings button too).
 fn flacora_tab(harness: &mut Harness<'_, PlayerApp>, section: &str) {
+    let page = harness.state().page_area().unwrap();
     harness
         .query_all_by_role_and_label(Role::Button, section)
-        .last()
+        .find(|node| page.contains(node.rect().center()))
         .unwrap()
         .click();
     harness.run_ok();
