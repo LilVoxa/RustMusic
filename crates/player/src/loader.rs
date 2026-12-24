@@ -205,13 +205,15 @@ impl Job {
         if self.cancelled() {
             return;
         }
-        if let Some(cache_file) = &self.cache_file
-            && let Err(error) = library_cache::save(cache_file, &root, &self.tags.entries())
-        {
-            log::warn!(
-                "cannot save the library cache {}: {error}",
-                cache_file.display()
-            );
+        if let Some(cache_file) = &self.cache_file {
+            match library_cache::save(cache_file, &root, &self.tags.entries()) {
+                // The next scan finds them in the file.
+                Ok(()) => self.tags.clear(),
+                Err(error) => log::warn!(
+                    "cannot save the library cache {}: {error}",
+                    cache_file.display()
+                ),
+            }
         }
         let loaded = LoadedLibrary::from_files(root, files);
         log::info!(

@@ -1,5 +1,6 @@
 //! Sorting and filtering for the views, kept apart from drawing so they can be tested.
 
+use std::borrow::Borrow;
 use std::cmp::Ordering;
 
 use rustmusic_core::grouping::{Library, SearchResult};
@@ -108,8 +109,11 @@ impl Keys {
 /// The indexes of `tracks` in the order of `sort`. Ties are broken by artist, album, disc,
 /// track number and title, then by the original order, so the result is stable. Text is
 /// compared without case.
-pub fn sorted_indices(tracks: &[Track], sort: TrackSort) -> Vec<usize> {
-    let keys: Vec<Keys> = tracks.iter().map(Keys::of).collect();
+pub fn sorted_indices<T: Borrow<Track>>(tracks: &[T], sort: TrackSort) -> Vec<usize> {
+    let keys: Vec<Keys> = tracks
+        .iter()
+        .map(|track| Keys::of(track.borrow()))
+        .collect();
     let mut order: Vec<usize> = (0..tracks.len()).collect();
     order.sort_by(|&a, &b| {
         let (Some(ka), Some(kb)) = (keys.get(a), keys.get(b)) else {
@@ -239,7 +243,7 @@ mod tests {
 
     #[test]
     fn sorting_an_empty_list_gives_nothing() {
-        assert!(sorted_indices(&[], TrackSort::default()).is_empty());
+        assert!(sorted_indices::<Track>(&[], TrackSort::default()).is_empty());
     }
 
     #[test]

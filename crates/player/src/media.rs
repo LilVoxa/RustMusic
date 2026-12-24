@@ -811,7 +811,7 @@ mod tests {
                     duration_ms: Some(100_000),
                     ..FileInfo::default()
                 };
-                track_from(Path::new(&format!("/m/{name}.mp3")), 1, &info)
+                std::sync::Arc::new(track_from(Path::new(&format!("/m/{name}.mp3")), 1, &info))
             })
             .collect();
         playback.play_list(tracks, 0);

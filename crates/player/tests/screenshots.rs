@@ -164,6 +164,11 @@ fn home_to_top(harness: &mut Harness<'_, PlayerApp>) {
     }
 }
 
+fn open_search(harness: &mut Harness<'_, PlayerApp>) {
+    harness.get_by_role(Role::TextInput).click();
+    harness.run_ok();
+}
+
 fn click(harness: &mut Harness<'_, PlayerApp>, label: &str) {
     harness.get_by_role_and_label(Role::Button, label).click();
     harness.run_ok();
@@ -236,7 +241,7 @@ fn screenshots() {
     harness.run_ok();
 
     // The search page, empty (its field focused), then with results.
-    click(&mut harness, "Search");
+    open_search(&mut harness);
     settle(&mut harness, |app| app.page() == &Page::Search);
     save(&mut harness, "08-search-empty");
     harness.get_by_role(Role::TextInput).type_text("night");
@@ -252,7 +257,7 @@ fn screenshots() {
     click(&mut harness, "Albums");
     settle(&mut harness, |app| app.page() == &Page::Albums);
     save(&mut harness, "22-albums-1920");
-    click(&mut harness, "Search");
+    open_search(&mut harness);
     settle(&mut harness, |app| app.page() == &Page::Search);
     save(&mut harness, "23-search-1920");
     click(&mut harness, "Albums");
@@ -423,7 +428,7 @@ fn screenshots() {
     harness.run_ok();
     save(&mut harness, "40-album-rows-2x");
     // The search field at twice the pixels, empty and with a text.
-    click(&mut harness, "Search");
+    open_search(&mut harness);
     settle(&mut harness, |app| app.page() == &Page::Search);
     save(&mut harness, "40b-search-2x");
     harness.get_by_role(Role::TextInput).type_text("night");

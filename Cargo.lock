@@ -2323,6 +2323,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "glam"
+version = "0.34.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b93da4f759d49f7398a60c73c09a2a417115ca8056950037a3a7a8fa236ae73c"
+dependencies = [
+ "bytemuck",
+]
+
+[[package]]
 name = "glifo"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3190,6 +3199,18 @@ name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
+
+[[package]]
+name = "liquid-rust"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68ec1a5666e51fe00f10ec48e78745a33c44d13f499b4612463c8899c35ea724"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "slotmap",
+ "wgpu",
+]
 
 [[package]]
 name = "litemap"
@@ -5304,7 +5325,7 @@ dependencies = [
 
 [[package]]
 name = "rustmusic"
-version = "6.3.0"
+version = "1.0.0"
 dependencies = [
  "directories",
  "dunce",
@@ -5315,6 +5336,7 @@ dependencies = [
  "flacora",
  "image",
  "libc",
+ "liquid-rust",
  "lofty",
  "log",
  "notify",
@@ -5339,7 +5361,7 @@ dependencies = [
 
 [[package]]
 name = "rustmusic-core"
-version = "6.3.0"
+version = "1.0.0"
 dependencies = [
  "actix-web",
  "dunce",
@@ -5356,7 +5378,7 @@ dependencies = [
 
 [[package]]
 name = "rustmusic-server"
-version = "6.3.0"
+version = "1.0.0"
 dependencies = [
  "actix-cors",
  "actix-files",

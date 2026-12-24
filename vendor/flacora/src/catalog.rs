@@ -847,8 +847,12 @@ impl App {
 
     pub fn catalog_artwork_loaded(&mut self, url: String, bytes: Option<Vec<u8>>) {
         self.catalog.artwork_loading = self.catalog.artwork_loading.saturating_sub(1);
-        let image =
-            bytes.and_then(|bytes| self.image_cache.as_ref().map(|cache| cache.load(bytes)));
+        // Drawn as small as history covers: keep no full-size artwork in memory.
+        let image = bytes.and_then(|bytes| {
+            self.image_cache
+                .as_ref()
+                .map(|cache| cache.load_scaled(bytes, App::IMAGE_SIDE, 1.0))
+        });
         self.catalog.artwork.insert(url.clone(), image);
         self.catalog.artwork_cached.push_back(url);
         if self.catalog.artwork_cached.len() > ARTWORK_CACHE

@@ -4,12 +4,18 @@
 //! it, then (when online extras are on) the Cover Art Archive, found through MusicBrainz. Only
 //! bytes that are recognisably JPEG, PNG, GIF, WebP or BMP are decoded and shown. Requests are
 //! served newest first, so the covers on screen come before those scrolled past.
+//!
+//! Covers come in two sizes: small ones for rows, the queue and the player, large ones for
+//! cards and the album page. The textures are bounded by their bytes, least recently used
+//! first.
 
 use std::collections::HashMap;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, ColorImage, TextureHandle, TextureOptions, load::SizedTexture};
 use rustmusic_core::config::{DEFAULT_COVERART_URL, DEFAULT_MUSICBRAINZ_URL, parse_base_url};
@@ -19,14 +25,43 @@ use rustmusic_core::online::{CoverAddress, CoverQuery, OnlineClient};
 use crate::audio::Repaint;
 use crate::cover_store::{CoverStore, Stored};
 
-/// Side of the square textures, in pixels.
+/// Side of the large square textures, in pixels.
 pub const COVER_PIXELS: u32 = 320;
-/// Most textures kept at once (about 400 KB each).
-pub const MAX_TEXTURES: usize = 160;
+/// Side of the small square textures, in pixels: sharp up to 56 points at 2x.
+pub const SMALL_COVER_PIXELS: u32 = 128;
+/// Most texture bytes kept at once (4 bytes per pixel): about 60 large or 380 small covers.
+pub const MAX_TEXTURE_BYTES: usize = 24 * 1024 * 1024;
 /// Largest image file read from a music folder.
 const MAX_FILE_BYTES: u64 = 30 * 1024 * 1024;
+/// Images with more pixels than this are decoded one at a time: decoding one takes many
+/// megabytes for a moment (a 3000x3000 cover takes 36 MB).
+const BIG_IMAGE_PIXELS: u64 = 1000 * 1000;
 /// Threads looking for local covers.
 const LOCAL_WORKERS: usize = 2;
+/// Downloaded covers kept in memory by the online client: none, they are kept on disk.
+const ONLINE_IMAGE_CACHE_BYTES: u64 = 0;
+
+/// Held while a big image is decoded, by whichever thread decodes it.
+static BIG_DECODE: Mutex<()> = Mutex::new(());
+
+/// The size a cover is shown at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CoverSize {
+    /// At most 56 points: rows, the queue, the player.
+    Small,
+    /// Cards and the album page.
+    Large,
+}
+
+impl CoverSize {
+    /// Side of the square texture, in pixels.
+    pub fn pixels(self) -> u32 {
+        match self {
+            Self::Small => SMALL_COVER_PIXELS,
+            Self::Large => COVER_PIXELS,
+        }
+    }
+}
 
 /// What is needed to find a cover.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +73,14 @@ pub struct CoverRequest {
     /// Album artist (or artist) and album name, for the online lookup.
     pub artist: Option<String>,
     pub album: Option<String>,
+}
+
+/// A request with the size it is wanted at (the size is kept apart so that the callers
+/// building requests need not know it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CoverJob {
+    request: CoverRequest,
+    size: CoverSize,
 }
 
 /// The state of one cover.
@@ -52,11 +95,61 @@ enum Slot {
     Loading,
     Ready {
         texture: TextureHandle,
+        /// The frame it was last drawn in (see [`CoverCache::clock`]).
         used: u64,
+        /// Bytes of the texture.
+        bytes: usize,
         /// A deep version of the cover's main colour, for backgrounds.
         colour: Color32,
     },
     Missing,
+    /// The online services could not be asked: looked for again from `at`.
+    Retry {
+        at: Instant,
+    },
+}
+
+/// The two sizes of one cover.
+#[derive(Default)]
+struct Entry {
+    small: Option<Slot>,
+    large: Option<Slot>,
+}
+
+impl Entry {
+    fn slot(&self, size: CoverSize) -> Option<&Slot> {
+        match size {
+            CoverSize::Small => self.small.as_ref(),
+            CoverSize::Large => self.large.as_ref(),
+        }
+    }
+
+    fn slot_mut(&mut self, size: CoverSize) -> &mut Option<Slot> {
+        match size {
+            CoverSize::Small => &mut self.small,
+            CoverSize::Large => &mut self.large,
+        }
+    }
+
+    fn slots(&self) -> impl Iterator<Item = &Slot> {
+        self.small.iter().chain(self.large.iter())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.small.is_none() && self.large.is_none()
+    }
+}
+
+/// A slot's answer to the window, marking it used in frame `clock`.
+fn shown(slot: &mut Slot, clock: u64) -> Cover {
+    match slot {
+        Slot::Ready { texture, used, .. } => {
+            *used = clock;
+            Cover::Ready(SizedTexture::from_handle(texture))
+        }
+        Slot::Loading => Cover::Loading,
+        Slot::Missing | Slot::Retry { .. } => Cover::Missing,
+    }
 }
 
 /// A stack of requests shared by worker threads; the newest request is served first, except
@@ -134,7 +227,15 @@ impl<T> Jobs<T> {
     }
 }
 
-type Found = (String, Option<Decoded>);
+/// What a lookup found.
+enum Answer {
+    Image(Decoded),
+    NotFound,
+    /// The online services could not be reached: worth asking again later.
+    Unreachable,
+}
+
+type Found = (String, CoverSize, Answer);
 
 /// The answer about a cover's web address: the key, and the address with how it was found
 /// (`Ok(None)`: none was found) or `Err` when the services could not be asked.
@@ -153,7 +254,7 @@ pub struct AddressQuery {
 /// A job of the online thread.
 enum OnlineJob {
     /// Find and download a cover.
-    Picture(CoverRequest),
+    Picture(CoverJob),
     /// Find the web address of a track's album cover, without downloading it.
     Address { key: String, query: AddressQuery },
 }
@@ -168,15 +269,25 @@ impl OnlineJob {
 
 /// The cover cache of the window.
 pub struct CoverCache {
-    slots: HashMap<String, Slot>,
+    entries: HashMap<String, Entry>,
+    /// Counts frames (one per [`Self::poll`]); a texture drawn in the current frame is never
+    /// dropped.
     clock: u64,
-    local: Arc<Jobs<CoverRequest>>,
+    local: Arc<Jobs<CoverJob>>,
     online_jobs: Arc<Jobs<OnlineJob>>,
     results: Receiver<Found>,
     /// The answers about covers' web addresses (for Discord).
     addresses: Receiver<AddressFound>,
     online: Arc<AtomicBool>,
+    /// Set by [`Self::release`] (a minimised window): no texture is made until the next
+    /// [`Self::poll`] or lookup.
+    released: bool,
+    /// How long a cover whose services could not be reached waits before it is asked again.
+    retry_delay: Duration,
 }
+
+/// Wait before asking the online services again after they could not be reached.
+const RETRY_DELAY: Duration = Duration::from_secs(60);
 
 impl CoverCache {
     /// Starts the worker threads. `online` says whether the Cover Art Archive may be asked.
@@ -217,13 +328,15 @@ impl CoverCache {
             log::error!("cannot start the online cover thread: {error}");
         }
         Self {
-            slots: HashMap::new(),
+            entries: HashMap::new(),
             clock: 0,
             local,
             online_jobs,
             results,
             addresses,
             online: online_flag,
+            released: false,
+            retry_delay: RETRY_DELAY,
         }
     }
 
@@ -231,78 +344,187 @@ impl CoverCache {
     pub fn set_online(&mut self, online: bool) {
         self.online.store(online, Ordering::Relaxed);
         if online {
-            self.slots.retain(|_, slot| !matches!(slot, Slot::Missing));
+            for entry in self.entries.values_mut() {
+                for size in [CoverSize::Small, CoverSize::Large] {
+                    let slot = entry.slot_mut(size);
+                    if matches!(slot, Some(Slot::Missing | Slot::Retry { .. })) {
+                        *slot = None;
+                    }
+                }
+            }
+            self.entries.retain(|_, entry| !entry.is_empty());
         }
     }
 
-    /// The cover for `key`; when it is not known yet, `request` is called and the cover is
-    /// looked for in the background.
+    /// The large cover for `key` (cards, the album page); when it is not known yet, `request`
+    /// is called and the cover is looked for in the background.
     pub fn get(&mut self, key: &str, request: impl FnOnce() -> CoverRequest) -> Cover {
-        self.clock += 1;
-        match self.slots.get_mut(key) {
-            Some(Slot::Ready { texture, used, .. }) => {
-                *used = self.clock;
-                Cover::Ready(SizedTexture::from_handle(texture))
-            }
-            Some(Slot::Loading) => Cover::Loading,
-            Some(Slot::Missing) => Cover::Missing,
-            None => {
-                self.slots.insert(key.to_owned(), Slot::Loading);
-                self.local.push(request());
-                Cover::Loading
-            }
-        }
+        self.get_sized(key, CoverSize::Large, request)
     }
 
-    /// Turns finished lookups into textures. Call once per frame.
+    /// The small cover for `key` (rows, the queue, the player: at most 56 points). A large
+    /// one already loaded is used instead.
+    pub fn get_small(&mut self, key: &str, request: impl FnOnce() -> CoverRequest) -> Cover {
+        self.get_sized(key, CoverSize::Small, request)
+    }
+
+    /// The cover for `key` at `size`, looked for in the background when not known yet.
+    pub fn get_sized(
+        &mut self,
+        key: &str,
+        size: CoverSize,
+        request: impl FnOnce() -> CoverRequest,
+    ) -> Cover {
+        let clock = self.clock;
+        // The window is shown again: what was released comes back by being asked for.
+        self.released = false;
+        let entry = self.entries.entry(key.to_owned()).or_default();
+        if size == CoverSize::Small
+            && let Some(large @ Slot::Ready { .. }) = &mut entry.large
+        {
+            return shown(large, clock);
+        }
+        // Checked only when drawn, so waiting asks for no repaint.
+        if let Some(Slot::Retry { at }) = entry.slot(size)
+            && Instant::now() >= *at
+        {
+            *entry.slot_mut(size) = None;
+        }
+        if let Some(slot) = entry.slot_mut(size) {
+            let cover = shown(slot, clock);
+            // While the large one loads, or when there is none, the small one stands in.
+            if cover != Cover::Loading && cover != Cover::Missing {
+                return cover;
+            }
+            if size == CoverSize::Large
+                && let Some(small @ Slot::Ready { .. }) = &mut entry.small
+            {
+                return shown(small, clock);
+            }
+            return cover;
+        }
+        *entry.slot_mut(size) = Some(Slot::Loading);
+        let stand_in = match &mut entry.small {
+            Some(small @ Slot::Ready { .. }) if size == CoverSize::Large => {
+                Some(shown(small, clock))
+            }
+            _ => None,
+        };
+        self.local.push(CoverJob {
+            request: request(),
+            size,
+        });
+        stand_in.unwrap_or(Cover::Loading)
+    }
+
+    /// Turns finished lookups into textures, and keeps the textures within
+    /// [`MAX_TEXTURE_BYTES`]. Call once per frame.
     pub fn poll(&mut self, ctx: &egui::Context) {
-        for (key, image) in self.results.try_iter() {
-            // A cover the cache gave up waiting for is not stored again.
-            let Some(slot) = self.slots.get_mut(&key) else {
-                continue;
-            };
-            *slot = match image {
-                Some(decoded) => Slot::Ready {
+        self.released = false;
+        let found: Vec<Found> = self.results.try_iter().collect();
+        for (key, size, answer) in found {
+            self.store_answer(ctx, &key, size, answer);
+        }
+        self.evict();
+        self.clock += 1;
+    }
+
+    /// Stores a found image, or a cover not found.
+    #[cfg(test)]
+    fn store(&mut self, ctx: &egui::Context, key: &str, size: CoverSize, image: Option<Decoded>) {
+        let answer = image.map_or(Answer::NotFound, Answer::Image);
+        self.store_answer(ctx, key, size, answer);
+    }
+
+    /// Stores the answer of a lookup. Only a cover still waited for is stored: one the cache
+    /// gave up on, or already has, is not.
+    fn store_answer(&mut self, ctx: &egui::Context, key: &str, size: CoverSize, answer: Answer) {
+        if self.released {
+            return;
+        }
+        let retry_at = Instant::now() + self.retry_delay;
+        let Some(entry) = self.entries.get_mut(key) else {
+            return;
+        };
+        let slot = entry.slot_mut(size);
+        if !matches!(slot, Some(Slot::Loading)) {
+            return;
+        }
+        *slot = Some(match answer {
+            Answer::Unreachable => Slot::Retry { at: retry_at },
+            Answer::Image(decoded) => {
+                let [width, height] = decoded.image.resolution();
+                Slot::Ready {
                     texture: ctx.load_texture(
-                        format!("cover:{key}"),
+                        format!("cover:{key}:{}", size.pixels()),
                         decoded.image,
                         TextureOptions::LINEAR,
                     ),
                     used: self.clock,
+                    bytes: width * height * 4,
                     colour: decoded.colour,
-                },
-                None => Slot::Missing,
-            };
+                }
+            }
+            Answer::NotFound => Slot::Missing,
+        });
+        // A large cover serves the small requests too: the small texture is not needed.
+        if size == CoverSize::Large
+            && matches!(entry.large, Some(Slot::Ready { .. }))
+            && matches!(entry.small, Some(Slot::Ready { .. }))
+        {
+            entry.small = None;
         }
-        self.evict();
     }
 
-    /// Drops the least recently used textures beyond [`MAX_TEXTURES`].
+    /// Drops the least recently used textures beyond [`MAX_TEXTURE_BYTES`], but none drawn
+    /// in the current frame.
     fn evict(&mut self) {
-        let held = self
-            .slots
-            .values()
-            .filter(|slot| matches!(slot, Slot::Ready { .. }))
-            .count();
-        if held <= MAX_TEXTURES {
+        let mut held = self.texture_bytes();
+        if held <= MAX_TEXTURE_BYTES {
             return;
         }
-        let mut ready: Vec<(u64, String)> = self
-            .slots
-            .iter()
-            .filter_map(|(key, slot)| match slot {
-                Slot::Ready { used, .. } => Some((*used, key.clone())),
-                _ => None,
-            })
-            .collect();
-        if ready.len() <= MAX_TEXTURES {
-            return;
+        let mut ready: Vec<(u64, usize, String, CoverSize)> = Vec::new();
+        for (key, entry) in &self.entries {
+            for size in [CoverSize::Small, CoverSize::Large] {
+                if let Some(Slot::Ready { used, bytes, .. }) = entry.slot(size)
+                    && *used < self.clock
+                {
+                    ready.push((*used, *bytes, key.clone(), size));
+                }
+            }
         }
-        ready.sort_unstable();
-        let excess = ready.len() - MAX_TEXTURES;
-        for (_, key) in ready.into_iter().take(excess) {
-            self.slots.remove(&key);
+        ready.sort_unstable_by_key(|(used, ..)| *used);
+        for (_, bytes, key, size) in ready {
+            if held <= MAX_TEXTURE_BYTES {
+                break;
+            }
+            if let Some(entry) = self.entries.get_mut(&key) {
+                *entry.slot_mut(size) = None;
+                if entry.is_empty() {
+                    self.entries.remove(&key);
+                }
+            }
+            held = held.saturating_sub(bytes);
         }
+    }
+
+    /// Drops every texture and forgets the covers ready or being looked for (for a minimised
+    /// window). Answers that land meanwhile are dropped, since no frame comes to draw them;
+    /// everything loads again when asked for.
+    pub fn release(&mut self) {
+        for entry in self.entries.values_mut() {
+            for size in [CoverSize::Small, CoverSize::Large] {
+                let slot = entry.slot_mut(size);
+                if matches!(slot, Some(Slot::Ready { .. } | Slot::Loading)) {
+                    *slot = None;
+                }
+            }
+        }
+        self.entries.retain(|_, entry| !entry.is_empty());
+        // The waiting lookups would only be dropped when they land.
+        self.local.remove(|_| true);
+        self.online_jobs.remove(|job| !job.is_address());
+        self.released = true;
     }
 
     /// Asks for the web address of the cover of a track's album (for Discord), through the same
@@ -327,20 +549,32 @@ impl CoverCache {
         self.addresses.try_iter().collect()
     }
 
+    fn slots(&self) -> impl Iterator<Item = &Slot> {
+        self.entries.values().flat_map(Entry::slots)
+    }
+
     /// Number of covers being looked for.
     pub fn pending(&self) -> usize {
-        self.slots
-            .values()
+        self.slots()
             .filter(|slot| matches!(slot, Slot::Loading))
             .count()
     }
 
     /// Number of textures held.
     pub fn textures(&self) -> usize {
-        self.slots
-            .values()
+        self.slots()
             .filter(|slot| matches!(slot, Slot::Ready { .. }))
             .count()
+    }
+
+    /// Bytes of the textures held.
+    pub fn texture_bytes(&self) -> usize {
+        self.slots()
+            .map(|slot| match slot {
+                Slot::Ready { bytes, .. } => *bytes,
+                _ => 0,
+            })
+            .sum()
     }
 }
 
@@ -352,7 +586,7 @@ impl Drop for CoverCache {
 }
 
 struct LocalWorker {
-    jobs: Arc<Jobs<CoverRequest>>,
+    jobs: Arc<Jobs<CoverJob>>,
     online_jobs: Arc<Jobs<OnlineJob>>,
     online: Arc<AtomicBool>,
     sender: Sender<Found>,
@@ -361,23 +595,23 @@ struct LocalWorker {
 
 impl LocalWorker {
     fn run(self) {
-        while let Some(request) = self.jobs.pop() {
-            if let Some(image) = local_cover(&request.file) {
-                self.answer(request.key, Some(image));
+        while let Some(job) = self.jobs.pop() {
+            if let Some(image) = local_cover_sized(&job.request.file, job.size) {
+                self.answer(job, Answer::Image(image));
             } else if self.online.load(Ordering::Relaxed)
-                && request.artist.is_some()
-                && request.album.is_some()
+                && job.request.artist.is_some()
+                && job.request.album.is_some()
             {
-                self.online_jobs.push(OnlineJob::Picture(request));
+                self.online_jobs.push(OnlineJob::Picture(job));
             } else {
-                self.answer(request.key, None);
+                self.answer(job, Answer::NotFound);
             }
         }
     }
 
-    fn answer(&self, key: String, image: Option<Decoded>) {
+    fn answer(&self, job: CoverJob, answer: Answer) {
         // The window may be gone; then nobody needs the answer.
-        let _ = self.sender.send((key, image));
+        let _ = self.sender.send((job.request.key, job.size, answer));
         (self.repaint)();
     }
 }
@@ -395,8 +629,8 @@ impl OnlineWorker {
     fn run(self) {
         let mut connection: Option<(tokio::runtime::Runtime, OnlineClient)> = None;
         while let Some(job) = self.jobs.pop() {
-            let request = match job {
-                OnlineJob::Picture(request) => request,
+            let CoverJob { request, size } = match job {
+                OnlineJob::Picture(job) => job,
                 OnlineJob::Address { key, query } => {
                     let answer = if self.online.load(Ordering::Relaxed) {
                         if connection.is_none() {
@@ -422,6 +656,7 @@ impl OnlineWorker {
                 }
             };
             let mut image = None;
+            let mut unreachable = false;
             if self.online.load(Ordering::Relaxed)
                 && let (Some(artist), Some(album)) = (&request.artist, &request.album)
             {
@@ -430,33 +665,41 @@ impl OnlineWorker {
                     .as_ref()
                     .map_or(Stored::Unknown, |store| store.lookup(artist, album));
                 match stored {
-                    Stored::Image(bytes) => image = decode(&bytes),
+                    Stored::Image(bytes) => image = decode_sized(&bytes, size),
                     Stored::NotFound => {}
                     Stored::Unknown => {
                         if connection.is_none() {
                             connection = connect();
                         }
+                        // No client could be made: like a service not reachable.
+                        unreachable = connection.is_none();
                         if let Some((runtime, client)) = &connection {
                             match runtime.block_on(client.try_cover(artist, album)) {
                                 Ok(Some(cover)) => {
                                     if let Some(store) = &self.store {
                                         store.store_image(artist, album, &cover.bytes);
                                     }
-                                    image = decode(&cover.bytes);
+                                    image = decode_sized(&cover.bytes, size);
                                 }
                                 Ok(None) => {
                                     if let Some(store) = &self.store {
                                         store.store_not_found(artist, album);
                                     }
                                 }
-                                // Not reachable: nothing is written down, it is asked again later.
-                                Err(_) => {}
+                                // Not reachable: nothing is written down, and the window asks
+                                // again later.
+                                Err(_) => unreachable = true,
                             }
                         }
                     }
                 }
             }
-            let _ = self.sender.send((request.key, image));
+            let answer = match image {
+                Some(image) => Answer::Image(image),
+                None if unreachable => Answer::Unreachable,
+                None => Answer::NotFound,
+            };
+            let _ = self.sender.send((request.key, size, answer));
             (self.repaint)();
         }
     }
@@ -473,17 +716,22 @@ fn connect() -> Option<(tokio::runtime::Runtime, OnlineClient)> {
     let coverart = parse_base_url(DEFAULT_COVERART_URL).ok()?;
     let client = OnlineClient::new(musicbrainz, coverart)
         .inspect_err(|error| log::error!("cannot create the online client: {error}"))
-        .ok()?;
+        .ok()?
+        // The covers found are kept on disk by the cover store; a copy in memory is waste.
+        .with_image_cache_bytes(ONLINE_IMAGE_CACHE_BYTES);
     Some((runtime, client))
 }
 
 impl CoverCache {
-    /// The deep main colour of the cover `key`, once it is loaded.
+    /// The deep main colour of the cover `key`, once it is loaded (at either size).
     pub fn colour(&self, key: &str) -> Option<Color32> {
-        match self.slots.get(key) {
-            Some(Slot::Ready { colour, .. }) => Some(*colour),
-            _ => None,
-        }
+        let entry = self.entries.get(key)?;
+        [CoverSize::Large, CoverSize::Small]
+            .into_iter()
+            .find_map(|size| match entry.slot(size) {
+                Some(Slot::Ready { colour, .. }) => Some(*colour),
+                _ => None,
+            })
     }
 }
 
@@ -494,9 +742,14 @@ pub struct Decoded {
     pub colour: Color32,
 }
 
-/// The embedded picture of `file`, or else the image file next to it, decoded.
+/// The embedded picture of `file`, or else the image file next to it, decoded large.
 pub fn local_cover(file: &Path) -> Option<Decoded> {
-    if let Some(image) = embedded_cover(file).and_then(|cover| decode(&cover.bytes)) {
+    local_cover_sized(file, CoverSize::Large)
+}
+
+/// The embedded picture of `file`, or else the image file next to it, decoded at `size`.
+pub fn local_cover_sized(file: &Path, size: CoverSize) -> Option<Decoded> {
+    if let Some(image) = embedded_cover(file).and_then(|cover| decode_sized(&cover.bytes, size)) {
         return Some(image);
     }
     let path = folder_cover(file)?;
@@ -507,26 +760,40 @@ pub fn local_cover(file: &Path) -> Option<Decoded> {
     let bytes = std::fs::read(&path)
         .inspect_err(|error| log::debug!("cannot read {}: {error}", path.display()))
         .ok()?;
-    decode(&bytes)
+    decode_sized(&bytes, size)
 }
 
-/// Decodes image bytes into a square texture image, if they are a recognised image format.
+/// Decodes image bytes into a large square texture image, if they are a recognised format.
 pub fn decode(bytes: &[u8]) -> Option<Decoded> {
+    decode_sized(bytes, CoverSize::Large)
+}
+
+/// Decodes image bytes into a square texture image of `size`, if they are a recognised image
+/// format. A big image waits for any other big one to be decoded first.
+// The `image` crate (0.25, zune-jpeg) cannot decode a JPEG at a reduced scale, so a big
+// picture is decoded whole and then scaled down.
+pub fn decode_sized(bytes: &[u8], size: CoverSize) -> Option<Decoded> {
     sniff_image_type(bytes)?;
+    let (width, height) = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .inspect_err(|error| log::debug!("cannot read a cover's size: {error}"))
+        .ok()?;
+    let _big = (u64::from(width) * u64::from(height) > BIG_IMAGE_PIXELS)
+        .then(|| BIG_DECODE.lock().unwrap_or_else(PoisonError::into_inner));
     let image = image::load_from_memory(bytes)
         .inspect_err(|error| log::debug!("cannot decode a cover: {error}"))
         .ok()?;
+    let side = size.pixels();
     let square = image
-        .resize_to_fill(
-            COVER_PIXELS,
-            COVER_PIXELS,
-            image::imageops::FilterType::Triangle,
-        )
+        .resize_to_fill(side, side, image::imageops::FilterType::Triangle)
         .to_rgba8();
-    let size = [square.width() as usize, square.height() as usize];
+    drop(image);
+    let pixels = [square.width() as usize, square.height() as usize];
     let colour = deep_colour(square.pixels().map(|pixel| pixel.0));
     Some(Decoded {
-        image: ColorImage::from_rgba_unmultiplied(size, square.as_raw()),
+        image: ColorImage::from_rgba_unmultiplied(pixels, square.as_raw()),
         colour,
     })
 }
@@ -579,11 +846,44 @@ mod tests {
     use super::*;
     use image::ImageFormat;
 
+    fn request(key: &str) -> CoverRequest {
+        CoverRequest {
+            key: key.to_owned(),
+            file: PathBuf::from("/m/a.mp3"),
+            artist: None,
+            album: None,
+        }
+    }
+
+    /// A plain decoded cover of `size`.
+    fn decoded(size: CoverSize) -> Decoded {
+        let side = size.pixels() as usize;
+        Decoded {
+            image: ColorImage::filled([side, side], Color32::RED),
+            colour: Color32::DARK_RED,
+        }
+    }
+
+    /// Asks for `key` at `size` and stores a decoded answer at once, as a worker would.
+    fn load(cache: &mut CoverCache, ctx: &egui::Context, key: &str, size: CoverSize) {
+        cache.get_sized(key, size, || request(key));
+        cache.store(ctx, key, size, Some(decoded(size)));
+    }
+
+    /// A cache whose workers take no job: the tests store the answers themselves.
+    fn offline_cache() -> CoverCache {
+        let cache = CoverCache::new(false, Arc::new(|| {}), None);
+        cache.local.close();
+        cache
+    }
+
     #[test]
     fn only_real_images_are_decoded() {
         let png = crate::fixture::cover_bytes(100.0, 0, 50, ImageFormat::Png).unwrap();
         let decoded = decode(&png).unwrap();
         assert_eq!(decoded.image.resolution(), [COVER_PIXELS as usize; 2]);
+        let small = decode_sized(&png, CoverSize::Small).unwrap();
+        assert_eq!(small.image.resolution(), [SMALL_COVER_PIXELS as usize; 2]);
         let [r, g, b, _] = decoded.colour.to_array();
         assert!(
             r.max(g).max(b) < 110,
@@ -624,22 +924,202 @@ mod tests {
         let with = request("with", "Aurora Fields/Northern Lights/01.wav");
         let without = request("without", "Neon Bloom/Electric Garden/01.wav");
         assert_eq!(cache.get("with", || with.clone()), Cover::Loading);
-        assert_eq!(cache.get("without", || without.clone()), Cover::Loading);
+        assert_eq!(
+            cache.get_small("without", || without.clone()),
+            Cover::Loading
+        );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         while cache.pending() > 0 && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));
             cache.poll(&ctx);
         }
-        assert!(matches!(
-            cache.get("with", || unreachable!()),
-            Cover::Ready(_)
-        ));
+        let Cover::Ready(texture) = cache.get("with", || unreachable!()) else {
+            panic!("the cover is ready");
+        };
+        assert_eq!(texture.size, egui::vec2(320.0, 320.0));
         assert_eq!(
-            cache.get("without", || unreachable!()),
+            cache.get_small("without", || unreachable!()),
             Cover::Missing,
             "offline"
         );
         assert_eq!(cache.textures(), 1);
+        assert_eq!(cache.texture_bytes(), 320 * 320 * 4);
+        assert!(cache.colour("with").is_some());
+    }
+
+    #[test]
+    fn the_textures_are_bounded_by_bytes_least_recently_used_first() {
+        let ctx = egui::Context::default();
+        let mut cache = offline_cache();
+        let large = 320 * 320 * 4;
+        let fit = MAX_TEXTURE_BYTES / large;
+        for index in 0..fit + 5 {
+            load(
+                &mut cache,
+                &ctx,
+                &format!("album {index}"),
+                CoverSize::Large,
+            );
+            // One frame per cover, so that each is older than the next.
+            cache.poll(&ctx);
+        }
+        assert!(cache.texture_bytes() <= MAX_TEXTURE_BYTES);
+        assert_eq!(cache.textures(), fit);
+        // The oldest went; the newest stay.
+        assert_eq!(cache.get("album 0", || request("album 0")), Cover::Loading);
+        let newest = format!("album {}", fit + 4);
+        assert!(matches!(
+            cache.get(&newest, || unreachable!()),
+            Cover::Ready(_)
+        ));
+    }
+
+    #[test]
+    fn a_cover_drawn_in_this_frame_is_never_dropped() {
+        let ctx = egui::Context::default();
+        let mut cache = offline_cache();
+        let large = 320 * 320 * 4;
+        let fit = MAX_TEXTURE_BYTES / large;
+        // All of them drawn in the same frame: more than the bound, and none may go yet.
+        for index in 0..fit + 5 {
+            load(
+                &mut cache,
+                &ctx,
+                &format!("album {index}"),
+                CoverSize::Large,
+            );
+        }
+        cache.poll(&ctx);
+        assert_eq!(cache.textures(), fit + 5);
+        // Next frame only the first is drawn again: it stays, older ones go.
+        assert!(matches!(
+            cache.get("album 0", || unreachable!()),
+            Cover::Ready(_)
+        ));
+        cache.poll(&ctx);
+        assert!(cache.texture_bytes() <= MAX_TEXTURE_BYTES);
+        assert!(matches!(
+            cache.get("album 0", || unreachable!()),
+            Cover::Ready(_)
+        ));
+    }
+
+    #[test]
+    fn a_small_request_uses_the_large_cover() {
+        let ctx = egui::Context::default();
+        let mut cache = offline_cache();
+        load(&mut cache, &ctx, "album", CoverSize::Small);
+        let Cover::Ready(small) = cache.get_small("album", || unreachable!()) else {
+            panic!("ready");
+        };
+        assert_eq!(small.size, egui::vec2(128.0, 128.0));
+        // The large one is asked for; the small one stands in while it loads.
+        assert_eq!(cache.get("album", || request("album")), Cover::Ready(small));
+        cache.store(
+            &ctx,
+            "album",
+            CoverSize::Large,
+            Some(decoded(CoverSize::Large)),
+        );
+        let Cover::Ready(large) = cache.get_small("album", || unreachable!()) else {
+            panic!("ready");
+        };
+        assert_eq!(large.size, egui::vec2(320.0, 320.0));
+        // The small texture is let go: the large one serves both.
+        assert_eq!(cache.textures(), 1);
+        assert_eq!(cache.texture_bytes(), 320 * 320 * 4);
+    }
+
+    #[test]
+    fn release_drops_the_textures_and_makes_none_until_asked_again() {
+        let ctx = egui::Context::default();
+        let mut cache = offline_cache();
+        load(&mut cache, &ctx, "ready", CoverSize::Large);
+        cache.get_small("loading", || request("loading"));
+        cache.release();
+        assert_eq!(cache.textures(), 0);
+        assert_eq!(cache.texture_bytes(), 0);
+        assert_eq!(cache.pending(), 0, "the lookup under way is forgotten");
+        // An answer landing while minimised makes no texture.
+        cache.store(
+            &ctx,
+            "loading",
+            CoverSize::Small,
+            Some(decoded(CoverSize::Small)),
+        );
+        assert_eq!(cache.textures(), 0);
+        // Shown again: it is looked for again when drawn.
+        let mut asked = false;
+        assert_eq!(
+            cache.get_small("loading", || {
+                asked = true;
+                request("loading")
+            }),
+            Cover::Loading
+        );
+        assert!(asked);
+        cache.store(
+            &ctx,
+            "loading",
+            CoverSize::Small,
+            Some(decoded(CoverSize::Small)),
+        );
+        assert!(matches!(
+            cache.get_small("loading", || unreachable!()),
+            Cover::Ready(_)
+        ));
+        // The released one loads again when asked for.
+        let mut asked = false;
+        assert_eq!(
+            cache.get("ready", || {
+                asked = true;
+                request("ready")
+            }),
+            Cover::Loading
+        );
+        assert!(asked);
+    }
+
+    #[test]
+    fn unreachable_services_are_asked_again_after_a_while() {
+        let ctx = egui::Context::default();
+        let mut cache = offline_cache();
+        cache.get("away", || request("away"));
+        cache.store_answer(&ctx, "away", CoverSize::Large, Answer::Unreachable);
+        assert_eq!(
+            cache.get("away", || unreachable!()),
+            Cover::Missing,
+            "waits"
+        );
+        // Once the delay is over it is looked for again.
+        cache.retry_delay = Duration::ZERO;
+        cache.get("later", || request("later"));
+        cache.store_answer(&ctx, "later", CoverSize::Large, Answer::Unreachable);
+        let mut asked = false;
+        assert_eq!(
+            cache.get("later", || {
+                asked = true;
+                request("later")
+            }),
+            Cover::Loading
+        );
+        assert!(asked);
+        // Not found is for good.
+        cache.store(&ctx, "later", CoverSize::Large, None);
+        assert_eq!(cache.get("later", || unreachable!()), Cover::Missing);
+    }
+
+    #[test]
+    fn a_large_cover_not_found_shows_the_small_one() {
+        let ctx = egui::Context::default();
+        let mut cache = offline_cache();
+        load(&mut cache, &ctx, "album", CoverSize::Small);
+        cache.get("album", || request("album"));
+        cache.store(&ctx, "album", CoverSize::Large, None);
+        assert!(matches!(
+            cache.get("album", || unreachable!()),
+            Cover::Ready(_)
+        ));
     }
 
     #[test]
@@ -655,11 +1135,9 @@ mod tests {
             },
         };
         jobs.push(question("old"));
-        jobs.push(OnlineJob::Picture(CoverRequest {
-            key: "picture".to_owned(),
-            file: PathBuf::from("/m/a.mp3"),
-            artist: None,
-            album: None,
+        jobs.push(OnlineJob::Picture(CoverJob {
+            request: request("picture"),
+            size: CoverSize::Small,
         }));
         jobs.push(question("older"));
         jobs.push(question("now"));
@@ -671,7 +1149,7 @@ mod tests {
             let pending = jobs.pending.lock().unwrap().len();
             (pending > 0).then(|| match jobs.pop() {
                 Some(OnlineJob::Address { key, .. }) => key,
-                Some(OnlineJob::Picture(request)) => request.key,
+                Some(OnlineJob::Picture(job)) => job.request.key,
                 None => String::new(),
             })
         })
@@ -695,11 +1173,9 @@ mod tests {
             },
         };
         let picture = |key: &str| {
-            OnlineJob::Picture(CoverRequest {
-                key: key.to_owned(),
-                file: PathBuf::from("/m/a.mp3"),
-                artist: None,
-                album: None,
+            OnlineJob::Picture(CoverJob {
+                request: request(key),
+                size: CoverSize::Large,
             })
         };
         jobs.push(question("first question"));
@@ -712,7 +1188,7 @@ mod tests {
             let pending = jobs.pending.lock().unwrap().len();
             (pending > 0).then(|| match jobs.pop() {
                 Some(OnlineJob::Address { key, .. }) => key,
-                Some(OnlineJob::Picture(request)) => request.key,
+                Some(OnlineJob::Picture(job)) => job.request.key,
                 None => String::new(),
             })
         })

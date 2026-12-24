@@ -188,8 +188,8 @@ fn list_row<T: Copy>(ui: &Ui, rect: Rect, row: Row<'_, T>) -> RowOutcome<T> {
     let mut menu_open = false;
     if let (Some(lines), Some(more)) = (row.menu, &more) {
         let menu = |ui: &mut Ui| show_menu(ui, &lines());
-        outcome.action = Popup::menu(more).show(menu).and_then(|shown| shown.inner);
-        if let Some(shown) = Popup::context_menu(&response).show(menu) {
+        outcome.action = widgets::glass_menu(Popup::menu(more), menu).and_then(|shown| shown.inner);
+        if let Some(shown) = widgets::glass_menu(Popup::context_menu(&response), menu) {
             outcome.action = outcome.action.or(shown.inner);
         }
         menu_open = Popup::is_id_open(ui.ctx(), Popup::default_response_id(more))

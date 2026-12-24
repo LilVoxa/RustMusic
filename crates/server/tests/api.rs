@@ -742,6 +742,144 @@ async fn albums_group_tracks_by_name_and_artist() {
     assert_eq!(body["skipped"].as_array().unwrap().len(), 1);
 }
 
+/// A JSON object with its keys in the order they were written (`Value` sorts them); a `tracks`
+/// list is read the same way.
+struct Ordered(Vec<(String, Value)>, Vec<Ordered>);
+
+impl<'de> serde::Deserialize<'de> for Ordered {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Fields;
+        impl<'de> serde::de::Visitor<'de> for Fields {
+            type Value = Ordered;
+            fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                out.write_str("a JSON object")
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> Result<Ordered, M::Error> {
+                let mut fields = Vec::new();
+                let mut tracks = Vec::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "tracks" {
+                        tracks = map.next_value()?;
+                        fields.push((key, Value::Null));
+                        continue;
+                    }
+                    let field = (key, map.next_value()?);
+                    fields.push(field);
+                }
+                Ok(Ordered(fields, tracks))
+            }
+        }
+        deserializer.deserialize_map(Fields)
+    }
+}
+
+impl Ordered {
+    fn keys(&self) -> Vec<&str> {
+        self.0.iter().map(|(key, _)| key.as_str()).collect()
+    }
+
+    fn get(&self, key: &str) -> &Value {
+        &self
+            .0
+            .iter()
+            .find(|(name, _)| name == key)
+            .expect("the field")
+            .1
+    }
+}
+
+/// Percent-encodes a query value as the app does in its addresses.
+fn encoded(value: &str) -> String {
+    value
+        .bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+                char::from(byte).to_string()
+            } else {
+                format!("%{byte:02X}")
+            }
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn track_and_album_fields_and_addresses_are_pinned() {
+    let app = TestApp::start().await;
+    standard_library(app.root());
+    let folder = app.root_str();
+    let (status, _, body) = app
+        .get_bytes("/albums", &[("path", folder.as_str())], &[])
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    #[derive(serde::Deserialize)]
+    struct Answer {
+        albums: Vec<Ordered>,
+    }
+    let answer: Answer = serde_json::from_slice(&body).expect("albums answer");
+    let album = &answer.albums[0];
+    assert_eq!(
+        album.keys(),
+        [
+            "id",
+            "name",
+            "artist",
+            "year",
+            "track_count",
+            "duration_ms",
+            "cover_url",
+            "tracks"
+        ]
+    );
+    let track = &album.1[0];
+    assert_eq!(
+        track.keys(),
+        [
+            "id",
+            "path",
+            "title",
+            "artist",
+            "album",
+            "album_artist",
+            "track_number",
+            "disc_number",
+            "year",
+            "genre",
+            "duration_ms",
+            "bitrate_kbps",
+            "sample_rate_hz",
+            "channels",
+            "format",
+            "size_bytes",
+            "stream_url",
+            "cover_url",
+            "lookup_url"
+        ]
+    );
+    let path = path_in(&app, "Daft Punk/Discovery/01.mp3");
+    assert_eq!(track.get("path"), &json!(path));
+    let query = encoded(&path);
+    assert_eq!(
+        track.get("stream_url"),
+        &json!(format!("/stream?path={query}"))
+    );
+    assert_eq!(
+        track.get("cover_url"),
+        &json!(format!("/cover?path={query}"))
+    );
+    assert_eq!(
+        track.get("lookup_url"),
+        &json!(format!("/lookup?path={query}"))
+    );
+    assert_eq!(
+        album.get("cover_url"),
+        &json!(format!("/cover?path={query}"))
+    );
+}
+
 #[tokio::test]
 async fn artists_list_albums_and_loose_tracks() {
     let app = TestApp::start().await;
@@ -1565,7 +1703,7 @@ async fn reported_paths_are_not_windows_verbatim_paths() {
 async fn unknown_and_old_routes_are_json_404() {
     let app = TestApp::start().await;
     let root = app.root_str();
-    // The prefix of the routes of version 3.0.0.
+    // The prefix of the routes of an early development version.
     let old = "/spotify";
     let mut routes = vec!["/nope".to_owned(), old.to_owned()];
     routes.extend(

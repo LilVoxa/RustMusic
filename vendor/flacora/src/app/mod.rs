@@ -218,6 +218,9 @@ pub struct App {
     pub images: BTreeMap<String, Image>,
     pub(crate) image_order: VecDeque<String>,
     pub image_cache: Option<ImageCache>,
+    /// While set, no cover is read or decoded: a host that shows Flacora as a page sets it
+    /// until the page is first opened (see [`App::defer_covers`]).
+    pub(crate) covers_deferred: bool,
     pub tools: Option<Tools>,
     #[cfg(feature = "standalone")]
     pub available_update: Option<updates::Release>,
@@ -231,6 +234,9 @@ pub struct App {
     pub(crate) status_queue: VecDeque<String>,
     pub(crate) status_serial: u64,
     pub(crate) cover_loading: BTreeSet<String>,
+    /// History covers that could not be read, newest last, so they are not read again on
+    /// every frame. Bounded by [`App::COVER_FAILED_LIMIT`].
+    pub(crate) cover_failed: VecDeque<String>,
     /// Flacora's own icon, shown in the sidebar.
     pub logo: Option<Image>,
     pub project_logos: Option<[Image; 2]>,
@@ -292,6 +298,7 @@ impl Default for App {
             images: BTreeMap::new(),
             image_order: VecDeque::new(),
             image_cache: None,
+            covers_deferred: false,
             tools: None,
             #[cfg(feature = "standalone")]
             available_update: None,
@@ -304,6 +311,7 @@ impl Default for App {
             status_queue: VecDeque::new(),
             status_serial: 0,
             cover_loading: BTreeSet::new(),
+            cover_failed: VecDeque::new(),
             logo: None,
             project_logos: None,
             provider_logos: BTreeMap::new(),
@@ -623,8 +631,9 @@ impl App {
             Msg::JobCover(id, path, bytes) => self.job_cover(id, path, bytes),
             Msg::Image(path, bytes) => {
                 self.cover_loading.remove(&path);
-                if let Some(bytes) = bytes {
-                    self.load_image(path, bytes);
+                match bytes {
+                    Some(bytes) => self.load_image(path, bytes),
+                    None => self.cover_unreadable(path),
                 }
             }
             Msg::LibraryFiles(serial, files) => {
@@ -799,22 +808,86 @@ impl App {
     }
 
     pub const IMAGE_CACHE_LIMIT: usize = 192;
+    /// Longest side of a decoded cover, in pixels: covers are drawn at most 44 points wide,
+    /// so this is sharp at twice that and keeps no full-size picture in memory.
+    pub const IMAGE_SIDE: f32 = 128.0;
+    /// Most decoded cover pixels kept at once (their mips included).
+    pub const IMAGE_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+    /// Keeps nothing read or decoded until [`App::resume_covers`]: a host showing Flacora as a
+    /// page calls this before the page is ever opened.
+    pub fn defer_covers(&mut self) {
+        self.covers_deferred = true;
+    }
+
+    /// Lets covers load again, starting with the history's.
+    pub fn resume_covers(&mut self) {
+        if !self.covers_deferred {
+            return;
+        }
+        self.covers_deferred = false;
+        if self.loaded {
+            self.load_history_covers();
+        }
+    }
+
+    /// Forgets a decoded cover (a host that made its own texture of it keeps no second copy);
+    /// it is read again when asked for.
+    pub fn forget_image(&mut self, path: &str) {
+        if self.images.remove(path).is_some() {
+            self.image_order.retain(|kept| kept != path);
+        }
+        self.cover_failed.retain(|failed| failed != path);
+    }
+
+    pub const COVER_FAILED_LIMIT: usize = 256;
+
+    /// Whether the cover at `path` could not be read: it is not asked for again until
+    /// [`App::forget_image`] or a new cover for it.
+    pub fn cover_failed(&self, path: &str) -> bool {
+        self.cover_failed.iter().any(|failed| failed == path)
+    }
+
+    pub fn cover_unreadable(&mut self, path: String) {
+        if self.cover_failed(&path) {
+            return;
+        }
+        self.cover_failed.push_back(path);
+        while self.cover_failed.len() > Self::COVER_FAILED_LIMIT {
+            self.cover_failed.pop_front();
+        }
+    }
 
     pub fn load_image(&mut self, path: String, bytes: Vec<u8>) {
+        if self.covers_deferred {
+            return;
+        }
+        self.cover_failed.retain(|failed| *failed != path);
         let Some(cache) = &self.image_cache else {
             return;
         };
         if self.images.contains_key(&path) {
             return;
         }
-        self.images.insert(path.clone(), cache.load(bytes));
+        // Decoded straight to the small size; the file's bytes go once it is decoded.
+        let image = cache.load_scaled(bytes, Self::IMAGE_SIDE, 1.0);
+        self.images.insert(path.clone(), image);
         self.image_order.push_back(path);
         self.evict_images();
     }
 
+    /// Decoded bytes of the covers kept. Images still decoding count as nothing, so the bound
+    /// is checked again at each new cover.
+    pub fn image_bytes(&self) -> usize {
+        self.images.values().map(Image::decoded_bytes).sum()
+    }
+
     fn evict_images(&mut self) {
         let mut attempts = self.image_order.len();
-        while self.images.len() > Self::IMAGE_CACHE_LIMIT && attempts > 0 {
+        let mut bytes = self.image_bytes();
+        while (self.images.len() > Self::IMAGE_CACHE_LIMIT || bytes > Self::IMAGE_CACHE_BYTES)
+            && attempts > 0
+        {
             attempts -= 1;
             let Some(oldest) = self.image_order.pop_front() else {
                 break;
@@ -827,7 +900,9 @@ impl App {
                 self.image_order.push_back(oldest);
                 continue;
             }
-            self.images.remove(&oldest);
+            if let Some(image) = self.images.remove(&oldest) {
+                bytes = bytes.saturating_sub(image.decoded_bytes());
+            }
         }
     }
 
@@ -837,6 +912,9 @@ impl App {
 
     pub(crate) fn load_history_covers(&mut self) {
         const INITIAL_COVERS: usize = 64;
+        if self.covers_deferred {
+            return;
+        }
         let Some(link) = &self.link else { return };
         let mut seen = BTreeSet::new();
         let covers: Vec<String> = self
@@ -864,8 +942,10 @@ impl App {
     }
 
     pub fn request_history_cover(&mut self, path: &str) {
-        if self.link.is_none()
+        if self.covers_deferred
+            || self.link.is_none()
             || self.images.contains_key(path)
+            || self.cover_failed(path)
             || !self.cover_loading.insert(path.to_owned())
         {
             return;

@@ -15,9 +15,11 @@
 //!   `Various Artists` that is only derived for a compilation is not an artist. Artists are
 //!   ordered by name.
 
+use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::models::{Album, Artist, Track};
 use crate::text::{comparable, stable_id};
@@ -28,8 +30,8 @@ pub const VARIOUS_ARTISTS: &str = "Various Artists";
 /// Tracks, albums and artists built from scanned tracks.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Library {
-    pub tracks: Vec<Track>,
-    pub albums: Vec<Album>,
+    pub tracks: Vec<Arc<Track>>,
+    pub albums: Vec<Arc<Album>>,
     pub artists: Vec<Artist>,
 }
 
@@ -44,7 +46,7 @@ fn folder_of(track: &Track) -> String {
 /// The album artist of each track (in the same order): its own album-artist tag, or else the
 /// first one carried by a track of the same folder with the same album name. `None` for tracks
 /// without an album tag or without any such tag. `tracks` must be in path order.
-pub fn effective_album_artists(tracks: &[Track]) -> Vec<Option<String>> {
+pub fn effective_album_artists(tracks: &[Arc<Track>]) -> Vec<Option<String>> {
     let mut by_folder: HashMap<(String, String), String> = HashMap::new();
     for track in tracks {
         if let (Some(album), Some(album_artist)) = (&track.album, &track.album_artist) {
@@ -83,11 +85,14 @@ pub fn artist_key(name: &str) -> String {
 
 /// The artist shown for an album: the first album-artist tag; otherwise the track artist when
 /// all tracks share one (ignoring case); otherwise [`VARIOUS_ARTISTS`].
-pub fn album_artist(tracks: &[Track]) -> String {
-    if let Some(tagged) = tracks.iter().find_map(|track| track.album_artist.clone()) {
+pub fn album_artist<T: Borrow<Track>>(tracks: &[T]) -> String {
+    if let Some(tagged) = tracks
+        .iter()
+        .find_map(|track| track.borrow().album_artist.clone())
+    {
         return tagged;
     }
-    let mut artists = tracks.iter().map(|track| track.artist.as_deref());
+    let mut artists = tracks.iter().map(|track| track.borrow().artist.as_deref());
     match artists.next().flatten() {
         Some(first)
             if artists
@@ -116,14 +121,14 @@ fn track_order(a: &Track, b: &Track) -> Ordering {
         .then_with(|| a.path.cmp(&b.path))
 }
 
-fn build_album(key: &str, mut tracks: Vec<Track>) -> Album {
+fn build_album(key: &str, mut tracks: Vec<Arc<Track>>) -> Album {
     // `tracks` is in path order here, so the name comes from the first file by path.
     let name = tracks
         .iter()
         .find_map(|track| track.album.clone())
         .unwrap_or_default();
     let artist = album_artist(&tracks);
-    tracks.sort_by(track_order);
+    tracks.sort_by(|a, b| track_order(a, b));
     Album {
         id: stable_id(&format!("album:{key}")),
         name,
@@ -131,10 +136,6 @@ fn build_album(key: &str, mut tracks: Vec<Track>) -> Album {
         year: tracks.iter().filter_map(|track| track.year).min(),
         track_count: tracks.len(),
         duration_ms: tracks.iter().filter_map(|track| track.duration_ms).sum(),
-        cover_url: tracks
-            .first()
-            .map(|track| track.cover_url.clone())
-            .unwrap_or_default(),
         tracks,
     }
 }
@@ -144,12 +145,13 @@ struct ArtistEntry {
     name: String,
     track_count: usize,
     album_keys: BTreeSet<String>,
-    loose_tracks: Vec<Track>,
+    loose_tracks: Vec<Arc<Track>>,
 }
 
 /// Groups tracks into albums and artists. The result does not depend on the input order.
 pub fn build(mut tracks: Vec<Track>) -> Library {
     tracks.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.id.cmp(&b.id)));
+    let tracks: Vec<Arc<Track>> = tracks.into_iter().map(Arc::new).collect();
 
     // Albums.
     let album_artists = effective_album_artists(&tracks);
@@ -158,19 +160,19 @@ pub fn build(mut tracks: Vec<Track>) -> Library {
         .zip(&album_artists)
         .map(|(track, album_artist)| album_key(track, album_artist.as_deref()))
         .collect();
-    let mut album_tracks: HashMap<String, Vec<Track>> = HashMap::new();
+    let mut album_tracks: HashMap<String, Vec<Arc<Track>>> = HashMap::new();
     for (track, key) in tracks.iter().zip(&keys) {
         if let Some(key) = key {
             album_tracks
                 .entry(key.clone())
                 .or_default()
-                .push(track.clone());
+                .push(Arc::clone(track));
         }
     }
-    let mut albums: Vec<(String, Album)> = album_tracks
+    let mut albums: Vec<(String, Arc<Album>)> = album_tracks
         .into_iter()
         .map(|(key, tracks)| {
-            let album = build_album(&key, tracks);
+            let album = Arc::new(build_album(&key, tracks));
             (key, album)
         })
         .collect();
@@ -196,7 +198,7 @@ pub fn build(mut tracks: Vec<Track>) -> Library {
                 Some(key) => {
                     entry.album_keys.insert(key.clone());
                 }
-                None => entry.loose_tracks.push(track.clone()),
+                None => entry.loose_tracks.push(Arc::clone(track)),
             }
         }
         if let (Some(name), Some(key)) = (album_artist, album) {
@@ -213,10 +215,10 @@ pub fn build(mut tracks: Vec<Track>) -> Library {
     let mut artists: Vec<Artist> = artists
         .into_iter()
         .map(|(key, entry)| {
-            let artist_albums: Vec<Album> = albums
+            let artist_albums: Vec<Arc<Album>> = albums
                 .iter()
                 .filter(|(album_key, _)| entry.album_keys.contains(album_key))
-                .map(|(_, album)| album.clone())
+                .map(|(_, album)| Arc::clone(album))
                 .collect();
             Artist {
                 id: stable_id(&format!("artist:{key}")),
@@ -240,8 +242,8 @@ pub fn build(mut tracks: Vec<Track>) -> Library {
 /// The tracks, albums and artists matching a search text.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SearchResult {
-    pub tracks: Vec<Track>,
-    pub albums: Vec<Album>,
+    pub tracks: Vec<Arc<Track>>,
+    pub albums: Vec<Arc<Album>>,
     pub artists: Vec<Artist>,
 }
 
@@ -424,7 +426,6 @@ mod tests {
             names(&discovery.tracks, |t| t.title.as_str()),
             ["One More Time", "Digital Love"]
         );
-        assert_eq!(discovery.cover_url, discovery.tracks[0].cover_url);
         assert_eq!(
             discovery.id,
             stable_id("album:discovery\u{1f}folder\u{1f}/m/dp"),

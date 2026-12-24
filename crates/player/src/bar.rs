@@ -3,41 +3,38 @@
 use std::time::Duration;
 
 use eframe::egui::{
-    self, Align, CornerRadius, Frame, Id, Layout, Popup, Pos2, Rect, RichText, Role, ScrollArea,
-    Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo, pos2, vec2,
+    self, Align, Color32, CornerRadius, Frame, Id, Layout, Popup, Pos2, Rect, RichText, Role,
+    ScrollArea, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo, pos2, vec2,
 };
 use rustmusic_core::models::Track;
 
 use crate::app::{Page, PlayerApp};
 use crate::formats::{self, format_seconds, group_thousands};
-use crate::pages::track_cover_request;
+use crate::glass;
+use crate::layout::{QUEUE_WIDTH, SHELL_GAP};
 use crate::playback::Status;
 use crate::queue::RepeatMode;
-use crate::theme::{PILL_OPACITY, Weight, font};
+use crate::theme::{ROW_RADIUS, THUMB_RADIUS, Weight, font};
+use crate::titlebar;
 use crate::views::track_artist;
 use crate::widgets::{self, Icon, IconLook};
 
 /// Height of the floating player.
-pub const PILL_HEIGHT: f32 = 56.0;
+pub const PILL_HEIGHT: f32 = 60.0;
 /// Space between the floating player and the bottom of the window.
-pub const PILL_GAP: f32 = 16.0;
+pub const PILL_GAP: f32 = 14.0;
 /// Room at the bottom of the window covered by the floating player.
 pub const PILL_SPACE: f32 = PILL_HEIGHT + PILL_GAP;
+/// Seconds an arrow key moves the position by, on the seek line.
+const SEEK_STEP: f32 = 5.0;
 /// Widest the floating player gets.
-const PILL_MAX_WIDTH: f32 = 760.0;
+const PILL_MAX_WIDTH: f32 = 820.0;
 /// Below this width the volume line is left out (the mute button stays).
 const PILL_COMPACT: f32 = 600.0;
 /// Below this width shuffle, repeat and mute are left out too.
 const PILL_TINY: f32 = 470.0;
-/// Width the queue panel takes from the window (the same as when it was a panel of 320 points
-/// floating 8 points from the edges).
-const QUEUE_WIDTH: f32 = 328.0;
-/// Space between the queue's content and the window's right edge, and its top and bottom
-/// edges (where the content was when the panel floated: 8 points of gap and 14 or 18 points
-/// of padding).
-const QUEUE_MARGIN: Vec2 = vec2(22.0, 26.0);
-/// Space between the queue's content and its page side.
-const QUEUE_MARGIN_LEFT: f32 = 14.0;
+/// Space between the edge of the queue's pane and what is in it.
+const QUEUE_PADDING: Vec2 = vec2(14.0, 18.0);
 /// Height of a queue row.
 const QUEUE_ROW: f32 = 54.0;
 
@@ -146,16 +143,9 @@ impl PlayerApp {
 
     fn draw_pill(&mut self, ui: &mut Ui, rect: Rect) {
         let palette = widgets::palette(ui);
-        let radius = CornerRadius::same((PILL_HEIGHT / 2.0) as u8);
-        let painter = ui.painter();
-        widgets::paint_shadow(painter, rect, radius.nw, 30, &palette);
-        painter.rect_filled(rect, radius, palette.pill.gamma_multiply(PILL_OPACITY));
-        painter.rect_stroke(
-            rect,
-            radius,
-            Stroke::new(1.0, palette.separator),
-            StrokeKind::Inside,
-        );
+        let id = Id::unique("player-pill");
+        let radius = PILL_HEIGHT / 2.0;
+        glass::surface(ui.painter(), id, rect, radius, glass::Kind::Bar, &palette);
 
         let compact = rect.width() < PILL_COMPACT;
         let tiny = rect.width() < PILL_TINY;
@@ -260,8 +250,8 @@ impl PlayerApp {
         self.seek_line_active = false;
         self.hovered_player_link = None;
         let thumb = Rect::from_min_size(
-            pos2(block.left() + 4.0, block.center().y - 18.0),
-            Vec2::splat(36.0),
+            pos2(block.left() + 4.0, block.center().y - 20.0),
+            Vec2::splat(40.0),
         );
         let text_left = thumb.right() + 10.0;
         let text_right = block.right() - 12.0;
@@ -276,7 +266,7 @@ impl PlayerApp {
             ui.interact(block, Id::unique("now-playing"), Sense::hover())
                 .widget_info(|| WidgetInfo::labeled(Role::Label, true, message));
             let painter = ui.painter();
-            painter.rect_filled(thumb, CornerRadius::same(6), palette.raised2);
+            painter.rect_filled(thumb, CornerRadius::same(THUMB_RADIUS), palette.control);
             widgets::paint_icon(
                 painter,
                 Rect::from_center_size(thumb.center(), Vec2::splat(18.0)),
@@ -392,15 +382,21 @@ impl PlayerApp {
                 target = Some(value);
             }
         }
+        if can_seek {
+            let steps = widgets::arrow_steps(ui, &seek);
+            if steps != 0.0 {
+                value = (value + steps * SEEK_STEP).clamp(0.0, duration);
+                target = Some(value);
+            }
+        }
         let shown = f64::from(value);
         seek.widget_info(|| WidgetInfo::slider(can_seek, shown, "Seek"));
-        let seeking = seek_here && (seek.hovered() || seek.dragged());
+        let seeking = seek_here && (seek.hovered() || seek.dragged() || seek.has_focus());
         self.seek_line_active = seeking;
         self.hovered_player_link = links.hovered.clone();
 
-        let key = format!("track:{}", track.id);
-        let cover = self.covers.get(&key, || track_cover_request(&track));
-        widgets::paint_cover_on(ui, thumb, cover, 6, palette.raised2);
+        let cover = self.track_cover(&track);
+        widgets::paint_cover_on(ui, thumb, cover, THUMB_RADIUS, palette.control);
         let painter = ui.painter();
 
         // On hover of the line, the times take the end of the title row.
@@ -599,36 +595,48 @@ impl PlayerApp {
         }
     }
 
-    /// The queue: a panel that fills the right side of the window, like the sidebar on the
+    /// The queue: a pane of glass on the right side of the window, like the sidebar on the
     /// left. Upcoming tracks can be
     /// removed (the cross on a row, or its menu), cleared, moved to the top (its menu) and
     /// reordered by dragging a row.
-    pub(crate) fn queue_panel(&mut self, ui: &mut Ui) {
+    ///
+    /// It slides in: `shown` goes from 0 to 1.
+    pub(crate) fn queue_panel(&mut self, ui: &mut Ui, light: Color32, shown: f32) {
         let mut action: Option<(usize, RowAction)> = None;
         let mut clear = false;
-        egui::Panel::right("queue")
-            .exact_size(QUEUE_WIDTH)
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(Frame::new())
-            .show(ui, |ui| {
-                let palette = widgets::palette(ui);
-                let panel = ui.max_rect();
-                self.queue_rect = Some(panel);
-                // The hairline is the first pixel column of the panel, on its page side.
-                widgets::paint_side_panel(ui.painter(), panel, panel.left() + 0.5, &palette);
-                let inner = Rect::from_min_max(
-                    panel.min + vec2(QUEUE_MARGIN_LEFT, QUEUE_MARGIN.y),
-                    panel.max - QUEUE_MARGIN,
-                );
-                ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
+        let window = ui.max_rect();
+        if self.show_queue {
+            // The page makes room at once.
+            egui::Panel::right("queue-room")
+                .exact_size(QUEUE_WIDTH)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(Frame::new())
+                .show(ui, |_| {});
+        }
+        // Under the buttons of the window.
+        let left = window.right() - QUEUE_WIDTH * shown;
+        let panel = Rect::from_min_size(
+            pos2(left, window.top() + titlebar::HEIGHT + 4.0),
+            vec2(
+                QUEUE_WIDTH - SHELL_GAP,
+                window.height() - titlebar::HEIGHT - 4.0 - SHELL_GAP,
+            ),
+        );
+        self.queue_rect = Some(panel);
+        widgets::pane(ui, "queue", panel, light, |ui| {
+            let palette = widgets::palette(ui);
+            let inner = panel.shrink2(QUEUE_PADDING);
+            ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
                     ui.label(
                         RichText::new("Playing Next")
                             .font(font(Weight::Bold, 20.0))
                             .extra_letter_spacing(-0.2),
                     );
                     ui.add_space(12.0);
-                    let upcoming: Vec<_> = self.playback.queue().upcoming().cloned().collect();
+                    // Only the count here: the visible rows are taken from the queue below, so
+                    // a long queue is not copied on every frame.
+                    let upcoming_len = self.playback.queue().upcoming_len();
                     let current = self.playback.current().cloned();
                     match &current {
                         Some(current) => {
@@ -640,7 +648,7 @@ impl PlayerApp {
                             self.current_row(ui, rect, current);
                             ui.add_space(14.0);
                         }
-                        None if upcoming.is_empty() => {
+                        None if upcoming_len == 0 => {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(
@@ -668,9 +676,9 @@ impl PlayerApp {
                     ui.horizontal(|ui| {
                         widgets::caption(
                             ui,
-                            &format!("Next up ({})", group_thousands(upcoming.len())),
+                            &format!("Next up ({})", group_thousands(upcoming_len)),
                         );
-                        if !upcoming.is_empty() {
+                        if upcoming_len > 0 {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 let button = egui::Button::new(
                                     RichText::new("Clear")
@@ -690,7 +698,7 @@ impl PlayerApp {
                         }
                     });
                     ui.add_space(2.0);
-                    if upcoming.is_empty() {
+                    if upcoming_len == 0 {
                         let text = if self.playback.repeat() == RepeatMode::Off {
                             "This is the last track."
                         } else {
@@ -714,16 +722,22 @@ impl PlayerApp {
                             .auto_shrink([false, false])
                             .content_margin(margin)
                             .show_viewport(ui, |ui, viewport| {
-                                ui.set_height(QUEUE_ROW * upcoming.len() as f32);
+                                ui.set_height(QUEUE_ROW * upcoming_len as f32);
                                 let origin = ui.max_rect().min;
                                 let width = ui.available_width();
                                 let first = (viewport.min.y / QUEUE_ROW).floor().max(0.0) as usize;
                                 let last = ((viewport.max.y / QUEUE_ROW).ceil().max(0.0) as usize)
-                                    .min(upcoming.len());
-                                for offset in first.min(last)..last {
-                                    let Some(track) = upcoming.get(offset) else {
-                                        continue;
-                                    };
+                                    .min(upcoming_len);
+                                let first = first.min(last);
+                                let visible: Vec<_> = self
+                                    .playback
+                                    .queue()
+                                    .upcoming()
+                                    .skip(first)
+                                    .take(last - first)
+                                    .cloned()
+                                    .collect();
+                                for (offset, track) in (first..).zip(&visible) {
                                     let rect = Rect::from_min_size(
                                         origin + vec2(0.0, offset as f32 * QUEUE_ROW),
                                         vec2(width, QUEUE_ROW),
@@ -733,7 +747,7 @@ impl PlayerApp {
                                         action = Some((offset, row_action));
                                     }
                                 }
-                                if let Some((from, to)) = self.drag_upcoming(ui, origin, upcoming.len())
+                                if let Some((from, to)) = self.drag_upcoming(ui, origin, upcoming_len)
                                 {
                                     action = Some((from, RowAction::MoveTo(to)));
                                 }
@@ -743,7 +757,7 @@ impl PlayerApp {
                         })
                     });
                 });
-            });
+        });
         if clear {
             self.playback.clear_upcoming();
         }
@@ -849,8 +863,9 @@ impl PlayerApp {
             }
             chosen
         };
-        let mut action = Popup::menu(&more).show(menu).and_then(|shown| shown.inner);
-        if let Some(shown) = Popup::context_menu(&response).show(menu) {
+        let mut action =
+            widgets::glass_menu(Popup::menu(&more), menu).and_then(|shown| shown.inner);
+        if let Some(shown) = widgets::glass_menu(Popup::context_menu(&response), menu) {
             action = action.or(shown.inner);
         }
         let menu_open = Popup::is_id_open(ui.ctx(), Popup::default_response_id(&more))
@@ -866,7 +881,7 @@ impl PlayerApp {
             let dragged = self.queue_drag.is_some_and(|(from, _)| from == offset);
             if hovered && !dragged {
                 ui.painter()
-                    .rect_filled(rect, CornerRadius::same(8), palette.hover);
+                    .rect_filled(rect, CornerRadius::same(ROW_RADIUS), palette.hover);
             }
             let room = if hovered { 64.0 } else { 0.0 };
             self.paint_queue_row(ui, rect, track, false, hovered || dragged, room);
@@ -875,7 +890,7 @@ impl PlayerApp {
                 for (button, icon) in [(&remove, Icon::Close), (&more, Icon::More)] {
                     let highlighted = button.hovered() || (icon == Icon::More && menu_open);
                     if highlighted {
-                        painter.circle_filled(button.rect.center(), 13.0, palette.raised2);
+                        painter.circle_filled(button.rect.center(), 13.0, palette.selected);
                     }
                     let colour = if button.hovered() {
                         palette.text
@@ -893,7 +908,7 @@ impl PlayerApp {
             if dragged {
                 ui.painter().rect_stroke(
                     rect.shrink(1.0),
-                    CornerRadius::same(8),
+                    CornerRadius::same(ROW_RADIUS),
                     Stroke::new(1.0, palette.accent_text.gamma_multiply(0.6)),
                     StrokeKind::Inside,
                 );
@@ -915,9 +930,8 @@ impl PlayerApp {
     ) {
         let palette = widgets::palette(ui);
         let thumb = Rect::from_min_size(rect.left_top() + vec2(6.0, 7.0), Vec2::splat(40.0));
-        let key = format!("track:{}", track.id);
-        let cover = self.covers.get(&key, || track_cover_request(track));
-        widgets::paint_cover(ui, thumb, cover, 6);
+        let cover = self.track_cover(track);
+        widgets::paint_cover(ui, thumb, cover, THUMB_RADIUS);
         let painter = ui.painter();
         let left = thumb.right() + 12.0;
         let width = rect.right() - left - 8.0 - room;

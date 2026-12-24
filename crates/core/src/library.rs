@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
 use crate::models::{Skipped, Track};
-use crate::text::{encode_query_value, stable_id, truncate};
+use crate::text::{stable_id, truncate};
 
 /// File extensions (lower case) of the supported audio formats, with the content type used to
 /// stream them. Each one is a format the `lofty` crate reads: MPEG audio, FLAC, WAV, AIFF,
@@ -384,6 +384,11 @@ impl TagCache {
         }
     }
 
+    /// Forgets every entry and gives their memory back.
+    pub fn clear(&self) {
+        *self.entries.lock().unwrap_or_else(PoisonError::into_inner) = HashMap::new();
+    }
+
     /// Number of times a file was actually parsed (for diagnostics and tests).
     pub fn parse_count(&self) -> u64 {
         self.parses.load(Ordering::Relaxed)
@@ -524,7 +529,6 @@ fn find_audio_files(root: &Path) -> Result<Vec<FoundFile>, AppError> {
 /// Builds the track answered for an audio file.
 pub fn track_from(path: &Path, size: u64, info: &FileInfo) -> Track {
     let display = display_path(path);
-    let encoded = encode_query_value(&display);
     Track {
         id: stable_id(&format!("track:{display}")),
         title: info.title.clone().unwrap_or_else(|| file_stem(path)),
@@ -541,9 +545,6 @@ pub fn track_from(path: &Path, size: u64, info: &FileInfo) -> Track {
         channels: info.channels,
         format: extension(path).unwrap_or_default(),
         size_bytes: size,
-        stream_url: format!("/stream?path={encoded}"),
-        cover_url: format!("/cover?path={encoded}"),
-        lookup_url: format!("/lookup?path={encoded}"),
         path: display,
     }
 }
@@ -654,15 +655,12 @@ mod tests {
     }
 
     #[test]
-    fn tracks_fall_back_to_the_file_name_and_encode_their_addresses() {
+    fn tracks_fall_back_to_the_file_name() {
         let track = track_from(Path::new("/m/My Song.final.mp3"), 42, &FileInfo::default());
         assert_eq!(track.title, "My Song.final");
         assert_eq!(track.artist, None);
         assert_eq!(track.format, "mp3");
         assert_eq!(track.size_bytes, 42);
-        assert_eq!(track.stream_url, "/stream?path=%2Fm%2FMy%20Song.final.mp3");
-        assert_eq!(track.cover_url, "/cover?path=%2Fm%2FMy%20Song.final.mp3");
-        assert_eq!(track.lookup_url, "/lookup?path=%2Fm%2FMy%20Song.final.mp3");
         assert_eq!(track.id, stable_id("track:/m/My Song.final.mp3"));
     }
 

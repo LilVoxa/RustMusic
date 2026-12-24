@@ -5,7 +5,7 @@ members = ["crates/core", "crates/server", "crates/player"]
 exclude = ["vendor/flacora"]
 
 [workspace.package]
-version = "6.3.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.100"
 authors = ["Needles"]
@@ -13,8 +13,8 @@ license = "MIT"
 repository = "https://github.com/notneedles/RustMusic"
 
 [workspace.dependencies]
-rustmusic-core = { path = "crates/core", version = "6.3.0" }
-rustmusic-server = { path = "crates/server", version = "6.3.0" }
+rustmusic-core = { path = "crates/core", version = "1.0.0" }
+rustmusic-server = { path = "crates/server", version = "1.0.0" }
 
 actix-cors = "0.7.2"
 actix-files = "0.7.6"
@@ -29,6 +29,7 @@ egui_system_font_provider = { version = "0.38.0", default-features = false }
 env_logger = "0.11.12"
 image = { version = "0.25.10", default-features = false }
 libc = "0.2.191"
+liquid-rust = "0.2.6"
 log = "0.4.35"
 lofty = "0.25.5"
 notify = "9.0.0"

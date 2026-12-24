@@ -2,11 +2,13 @@
 
 use std::io::ErrorKind;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use actix_files::NamedFile;
 use actix_web::http::header::{CacheControl, CacheDirective};
 use actix_web::mime::{self, Mime};
 use actix_web::{HttpRequest, HttpResponse, get, web};
+use serde::ser::{SerializeStruct, Serializer};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -107,28 +109,134 @@ struct Health {
 }
 
 #[derive(Serialize)]
-struct TracksAnswer {
-    tracks: Vec<Track>,
+struct TracksAnswer<'a> {
+    tracks: TracksJson<'a>,
     skipped: Vec<Skipped>,
 }
 
 #[derive(Serialize)]
-struct AlbumsAnswer {
-    albums: Vec<Album>,
+struct AlbumsAnswer<'a> {
+    albums: AlbumsJson<'a>,
     skipped: Vec<Skipped>,
 }
 
 #[derive(Serialize)]
-struct ArtistsAnswer {
-    artists: Vec<Artist>,
+struct ArtistsAnswer<'a> {
+    artists: ArtistsJson<'a>,
     skipped: Vec<Skipped>,
 }
 
 #[derive(Serialize)]
-struct SearchAnswer {
-    tracks: Vec<Track>,
-    albums: Vec<Album>,
-    artists: Vec<Artist>,
+struct SearchAnswer<'a> {
+    tracks: TracksJson<'a>,
+    albums: AlbumsJson<'a>,
+    artists: ArtistsJson<'a>,
+}
+
+// Tracks and albums are shared in the library and carry no addresses, so the answers wrap them
+// and write each address as they go instead of copying the library.
+
+/// The relative address of a route for a file, such as `/stream?path=...`.
+fn file_url(route: &str, path: &str) -> String {
+    format!("/{route}?path={}", text::encode_query_value(path))
+}
+
+/// A track as answered: its fields, then the addresses of `/stream`, `/cover` and `/lookup`.
+struct TrackJson<'a>(&'a Track);
+
+impl Serialize for TrackJson<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let track = self.0;
+        let mut out = serializer.serialize_struct("Track", 19)?;
+        out.serialize_field("id", &track.id)?;
+        out.serialize_field("path", &track.path)?;
+        out.serialize_field("title", &track.title)?;
+        out.serialize_field("artist", &track.artist)?;
+        out.serialize_field("album", &track.album)?;
+        out.serialize_field("album_artist", &track.album_artist)?;
+        out.serialize_field("track_number", &track.track_number)?;
+        out.serialize_field("disc_number", &track.disc_number)?;
+        out.serialize_field("year", &track.year)?;
+        out.serialize_field("genre", &track.genre)?;
+        out.serialize_field("duration_ms", &track.duration_ms)?;
+        out.serialize_field("bitrate_kbps", &track.bitrate_kbps)?;
+        out.serialize_field("sample_rate_hz", &track.sample_rate_hz)?;
+        out.serialize_field("channels", &track.channels)?;
+        out.serialize_field("format", &track.format)?;
+        out.serialize_field("size_bytes", &track.size_bytes)?;
+        out.serialize_field("stream_url", &file_url("stream", &track.path))?;
+        out.serialize_field("cover_url", &file_url("cover", &track.path))?;
+        out.serialize_field("lookup_url", &file_url("lookup", &track.path))?;
+        out.end()
+    }
+}
+
+/// A list of tracks as answered.
+struct TracksJson<'a>(&'a [Arc<Track>]);
+
+impl Serialize for TracksJson<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().map(|track| TrackJson(track)))
+    }
+}
+
+/// An album as answered; its cover address is that of its first track.
+struct AlbumJson<'a>(&'a Album);
+
+impl Serialize for AlbumJson<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let album = self.0;
+        let cover_url = album
+            .tracks
+            .first()
+            .map(|track| file_url("cover", &track.path))
+            .unwrap_or_default();
+        let mut out = serializer.serialize_struct("Album", 8)?;
+        out.serialize_field("id", &album.id)?;
+        out.serialize_field("name", &album.name)?;
+        out.serialize_field("artist", &album.artist)?;
+        out.serialize_field("year", &album.year)?;
+        out.serialize_field("track_count", &album.track_count)?;
+        out.serialize_field("duration_ms", &album.duration_ms)?;
+        out.serialize_field("cover_url", &cover_url)?;
+        out.serialize_field("tracks", &TracksJson(&album.tracks))?;
+        out.end()
+    }
+}
+
+/// A list of albums as answered.
+struct AlbumsJson<'a>(&'a [Arc<Album>]);
+
+impl Serialize for AlbumsJson<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().map(|album| AlbumJson(album)))
+    }
+}
+
+/// An artist as answered.
+struct ArtistJson<'a>(&'a Artist);
+
+impl Serialize for ArtistJson<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let artist = self.0;
+        let mut out = serializer.serialize_struct("Artist", 6)?;
+        out.serialize_field("id", &artist.id)?;
+        out.serialize_field("name", &artist.name)?;
+        out.serialize_field("track_count", &artist.track_count)?;
+        out.serialize_field("album_count", &artist.album_count)?;
+        out.serialize_field("albums", &AlbumsJson(&artist.albums))?;
+        out.serialize_field("loose_tracks", &TracksJson(&artist.loose_tracks))?;
+        out.end()
+    }
+}
+
+/// A list of artists as answered.
+struct ArtistsJson<'a>(&'a [Artist]);
+
+impl Serialize for ArtistsJson<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().map(ArtistJson))
+    }
 }
 
 #[get("/")]
@@ -166,7 +274,7 @@ async fn tracks(
 ) -> Result<HttpResponse, AppError> {
     let (library, skipped) = load_library(&state, query.into_inner().path).await?;
     Ok(HttpResponse::Ok().json(TracksAnswer {
-        tracks: library.tracks,
+        tracks: TracksJson(&library.tracks),
         skipped,
     }))
 }
@@ -178,7 +286,7 @@ async fn albums(
 ) -> Result<HttpResponse, AppError> {
     let (library, skipped) = load_library(&state, query.into_inner().path).await?;
     Ok(HttpResponse::Ok().json(AlbumsAnswer {
-        albums: library.albums,
+        albums: AlbumsJson(&library.albums),
         skipped,
     }))
 }
@@ -190,7 +298,7 @@ async fn artists(
 ) -> Result<HttpResponse, AppError> {
     let (library, skipped) = load_library(&state, query.into_inner().path).await?;
     Ok(HttpResponse::Ok().json(ArtistsAnswer {
-        artists: library.artists,
+        artists: ArtistsJson(&library.artists),
         skipped,
     }))
 }
@@ -205,9 +313,9 @@ async fn search(
     let (library, _) = load_library(&state, query.path).await?;
     let found = library.search(&text);
     Ok(HttpResponse::Ok().json(SearchAnswer {
-        tracks: found.tracks,
-        albums: found.albums,
-        artists: found.artists,
+        tracks: TracksJson(&found.tracks),
+        albums: AlbumsJson(&found.albums),
+        artists: ArtistsJson(&found.artists),
     }))
 }
 

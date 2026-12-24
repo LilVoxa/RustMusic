@@ -946,7 +946,7 @@ impl FlacoraState {
                         NotificationKind::Success => palette.text,
                         NotificationKind::Warning | NotificationKind::Error => palette.warning,
                     };
-                    let frame = notice_frame(palette).show(ui, |ui| {
+                    let frame = notice_frame(ui, |ui| {
                         ui.horizontal(|ui| {
                             let galley = ui.painter().layout(
                                 notice.message.clone(),

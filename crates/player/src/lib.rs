@@ -33,6 +33,9 @@ pub mod flacora;
 pub mod flacora_setup;
 pub mod folder_picker;
 pub mod formats;
+pub mod glass;
+pub mod history;
+pub mod home;
 pub mod layout;
 pub mod library_cache;
 pub mod licences;
@@ -44,19 +47,23 @@ pub mod queue;
 pub mod selftest;
 pub mod session;
 pub mod settings;
+pub mod sidebar;
+pub mod tabs;
 pub mod testing;
 pub mod theme;
+pub mod titlebar;
 pub mod update;
 pub mod views;
 pub mod watcher;
 pub mod widgets;
+pub mod window_frame;
 #[cfg(windows)]
 pub mod windows_shell;
 
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use eframe::egui;
+use eframe::{egui, egui_wgpu, wgpu};
 
 pub use app::{AppOptions, Page, PlayerApp};
 use settings::AppPaths;
@@ -73,11 +80,79 @@ pub fn native_options(paths: &AppPaths) -> eframe::NativeOptions {
         viewport = viewport.with_icon(Arc::new(icon));
     }
     eframe::NativeOptions {
-        viewport,
+        viewport: window_frame::viewport(viewport),
         persist_window: paths.window_file.is_some(),
         persistence_path: paths.window_file.clone(),
+        wgpu_options: graphics_options(),
         ..Default::default()
     }
+}
+
+/// How the graphics card is used: one driver instead of every one installed (each keeps tens
+/// of megabytes), the card that uses the least power where there are two, and small blocks of
+/// memory instead of the 64 to 256 MB that wgpu reserves for games.
+///
+/// `WGPU_BACKEND` and `WGPU_POWER_PREF` choose others, as everywhere with wgpu.
+fn graphics_options() -> egui_wgpu::WgpuConfiguration {
+    let mut options = egui_wgpu::WgpuConfiguration::default()
+        .with_surface_config(egui_wgpu::SurfaceConfig::LOW_LATENCY);
+    if let egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup {
+        if wgpu::Backends::from_env().is_none()
+            && let Some(backend) = usable_backend()
+        {
+            setup.instance_descriptor.backends = backend;
+        }
+        setup.power_preference =
+            wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::LowPower);
+        let describe = Arc::clone(&setup.device_descriptor);
+        setup.device_descriptor = Arc::new(move |adapter| {
+            let mut device = describe(adapter);
+            device.memory_hints = wgpu::MemoryHints::MemoryUsage;
+            // Its clock, to see whether it keeps up with the glass.
+            device.required_features |= glass::timing::FEATURES & adapter.features();
+            device
+        });
+    }
+    options
+}
+
+/// The graphics interface to use: the first one that a graphics card answers to; `None` leaves
+/// the choice among all of them.
+///
+/// Vulkan comes first on Windows too: measured on a Radeon RX 6650 XT, the same window takes 80
+/// to 90 MB less of the computer's memory than with DirectX 12.
+fn usable_backend() -> Option<wgpu::Backends> {
+    let candidates: &[wgpu::Backends] = if cfg!(target_os = "macos") {
+        &[wgpu::Backends::METAL]
+    } else if cfg!(windows) {
+        &[wgpu::Backends::VULKAN, wgpu::Backends::DX12]
+    } else {
+        &[wgpu::Backends::VULKAN]
+    };
+    candidates.iter().copied().find(|backend| answers(*backend))
+}
+
+/// Whether the window is drawn by AMD's driver for Windows (see [`PlayerApp::settle_driver`]).
+pub fn driver_needs_settling(cc: &eframe::CreationContext<'_>) -> bool {
+    const AMD: u32 = 0x1002;
+    let state = cc.wgpu_render_state.as_ref();
+    cfg!(windows) && state.is_some_and(|state| state.adapter.get_info().vendor == AMD)
+}
+
+/// Whether a graphics card (not a program that imitates one) can be used through `backend`.
+fn answers(backend: wgpu::Backends) -> bool {
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = backend;
+    let instance = wgpu::Instance::new(descriptor);
+    let adapters = std::pin::pin!(instance.enumerate_adapters(backend));
+    // Outside a browser the answer is there at once.
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    let std::task::Poll::Ready(adapters) = adapters.poll(&mut context) else {
+        return false;
+    };
+    adapters
+        .iter()
+        .any(|adapter| adapter.get_info().device_type != wgpu::DeviceType::Cpu)
 }
 
 /// Opens the window and runs the player until it is closed. When "Restart now" closed it after
@@ -98,6 +173,8 @@ pub fn run(bundled_extensions: flacora_setup::BundledExtensions) -> ExitCode {
         "RustMusic",
         window_options,
         Box::new(move |cc| {
+            glass::install(cc);
+            window_frame::install(cc);
             let ctx = cc.egui_ctx.clone();
             let output = audio::RodioOutput::open(Arc::new(move || ctx.request_repaint()));
             let cache = paths.cache_folder().map(std::path::Path::to_path_buf);
@@ -113,6 +190,9 @@ pub fn run(bundled_extensions: flacora_setup::BundledExtensions) -> ExitCode {
                 media.map(|media| Box::new(media) as Box<dyn media::SystemMediaControls>);
             let mut app = PlayerApp::new(&cc.egui_ctx, options);
             app.set_restart_slot(app_restart);
+            if driver_needs_settling(cc) {
+                app.settle_driver();
+            }
             Ok(Box::new(app))
         }),
     );

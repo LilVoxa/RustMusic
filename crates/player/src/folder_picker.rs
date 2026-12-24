@@ -7,6 +7,7 @@ use std::sync::mpsc::{self, Receiver};
 use eframe::egui::{self, Key, Ui, vec2};
 use rustmusic_core::text::comparable;
 
+use crate::theme::{CARD_RADIUS, PANEL_RADIUS, Weight, font};
 use crate::widgets::{self, Icon, IconLook};
 
 /// Most sub-folders listed.
@@ -120,120 +121,130 @@ impl FolderPicker {
         self.poll();
         let mut outcome = PickerOutcome::Open;
         let mut go_to: Option<PathBuf> = None;
-        let palette_frame = egui::Frame::popup(&ctx.global_style())
-            .inner_margin(egui::Margin::same(22))
-            .corner_radius(egui::CornerRadius::same(14));
         let modal = egui::Modal::new(egui::Id::unique("folder-picker"))
-            .frame(palette_frame)
+            .frame(egui::Frame::NONE)
+            .backdrop_color(egui::Color32::from_black_alpha(70))
             .show(ctx, |ui| {
-                ui.set_width(580.0);
-                let palette = widgets::palette(ui);
-                ui.label(
-                    egui::RichText::new("Choose your music folder")
-                        .size(21.0)
-                        .strong(),
-                );
-                ui.label(
-                    egui::RichText::new(
-                        "Pick the folder that holds your music; sub-folders are included.",
-                    )
-                    .color(palette.weak_text),
-                );
-                ui.add_space(8.0);
-
-                ui.horizontal(|ui| {
-                    let up = up_target(&self.current);
-                    ui.add_enabled_ui(up.is_some(), |ui| {
-                        if widgets::icon_button(
-                            ui,
-                            Icon::Up,
-                            "Parent folder",
-                            30.0,
-                            IconLook::Plain,
-                        )
-                        .clicked()
-                        {
-                            go_to = up.clone();
-                        }
-                    });
-                    let field = ui.add(
-                        egui::TextEdit::singleline(&mut self.path_text)
-                            .desired_width(ui.available_width())
-                            .hint_text("Folder path"),
+                widgets::glass_frame(ui, PANEL_RADIUS, egui::Margin::same(22), |ui| {
+                    ui.set_width(580.0);
+                    let palette = widgets::palette(ui);
+                    ui.label(
+                        egui::RichText::new("Choose your music folder")
+                            .font(font(Weight::Bold, 20.0))
+                            .extra_letter_spacing(-0.2),
                     );
-                    if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                        go_to = Some(PathBuf::from(self.path_text.trim()));
-                    }
-                });
+                    ui.label(
+                        egui::RichText::new(
+                            "Pick the folder that holds your music; sub-folders are included.",
+                        )
+                        .color(palette.weak_text),
+                    );
+                    ui.add_space(8.0);
 
-                ui.horizontal(|ui| {
-                    for (name, path) in &self.places {
-                        if ui.small_button(name.as_str()).clicked() {
-                            go_to = Some(path.clone());
-                        }
-                    }
-                });
-                ui.add_space(4.0);
-
-                let list_frame = egui::Frame::new()
-                    .fill(palette.surface)
-                    .corner_radius(egui::CornerRadius::same(10))
-                    .inner_margin(egui::Margin::same(6));
-                list_frame.show(ui, |ui| {
-                    ui.set_min_height(280.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt("folder-list")
-                        .max_height(280.0)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| match &self.listing {
-                            Listing::Loading(_) => {
-                                ui.label(
-                                    egui::RichText::new("Reading the folder…")
-                                        .color(palette.weak_text),
-                                );
-                            }
-                            Listing::Failed(message) => {
-                                ui.label(egui::RichText::new(message).color(palette.warning));
-                            }
-                            Listing::Ready(entries) if entries.is_empty() => {
-                                ui.label(
-                                    egui::RichText::new("No sub-folders here.")
-                                        .color(palette.weak_text),
-                                );
-                            }
-                            Listing::Ready(entries) => {
-                                for (name, path) in entries {
-                                    if folder_row(ui, name).clicked() {
-                                        go_to = Some(path.clone());
-                                    }
-                                }
+                    ui.horizontal(|ui| {
+                        let up = up_target(&self.current);
+                        ui.add_enabled_ui(up.is_some(), |ui| {
+                            if widgets::icon_button(
+                                ui,
+                                Icon::Up,
+                                "Parent folder",
+                                30.0,
+                                IconLook::Plain,
+                            )
+                            .clicked()
+                            {
+                                go_to = up.clone();
                             }
                         });
-                });
+                        let field = ui.add(
+                            egui::TextEdit::singleline(&mut self.path_text)
+                                .desired_width(ui.available_width())
+                                .hint_text("Folder path"),
+                        );
+                        if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            go_to = Some(PathBuf::from(self.path_text.trim()));
+                        }
+                    });
 
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    let shown = if self.current.as_os_str().is_empty() {
-                        "This computer".to_owned()
-                    } else {
-                        self.current.to_string_lossy().into_owned()
-                    };
-                    ui.label(egui::RichText::new(shown).color(palette.weak_text).small());
-                    // Only a folder that could be listed can be chosen.
-                    let can_choose = matches!(self.listing, Listing::Ready(_))
-                        && !self.current.as_os_str().is_empty();
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let chosen = ui
-                            .add_enabled_ui(can_choose, |ui| {
-                                widgets::accent_button(ui, "Use this folder").clicked()
-                            })
-                            .inner;
-                        if chosen {
-                            outcome = PickerOutcome::Chosen(self.current.clone());
+                    ui.horizontal(|ui| {
+                        for (name, path) in &self.places {
+                            if ui.button(name.as_str()).clicked() {
+                                go_to = Some(path.clone());
+                            }
                         }
-                        if ui.button("Cancel").clicked() {
-                            outcome = PickerOutcome::Cancelled;
-                        }
+                    });
+                    ui.add_space(4.0);
+
+                    let list_frame = egui::Frame::new()
+                        .fill(palette.control)
+                        .corner_radius(egui::CornerRadius::same(CARD_RADIUS))
+                        .inner_margin(egui::Margin::same(6));
+                    list_frame.show(ui, |ui| {
+                        ui.set_min_height(280.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("folder-list")
+                            .max_height(280.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| match &self.listing {
+                                Listing::Loading(_) => {
+                                    ui.label(
+                                        egui::RichText::new("Reading the folder…")
+                                            .color(palette.weak_text),
+                                    );
+                                }
+                                Listing::Failed(message) => {
+                                    ui.label(egui::RichText::new(message).color(palette.warning));
+                                }
+                                Listing::Ready(entries) if entries.is_empty() => {
+                                    ui.label(
+                                        egui::RichText::new("No sub-folders here.")
+                                            .color(palette.weak_text),
+                                    );
+                                }
+                                Listing::Ready(entries) => {
+                                    for (name, path) in entries {
+                                        if folder_row(ui, name).clicked() {
+                                            go_to = Some(path.clone());
+                                        }
+                                    }
+                                }
+                            });
+                    });
+
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        let shown = if self.current.as_os_str().is_empty() {
+                            "This computer".to_owned()
+                        } else {
+                            self.current.to_string_lossy().into_owned()
+                        };
+                        // Only a folder that could be listed can be chosen.
+                        let can_choose = matches!(self.listing, Listing::Ready(_))
+                            && !self.current.as_os_str().is_empty();
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let chosen = ui
+                                .add_enabled_ui(can_choose, |ui| {
+                                    widgets::accent_button(ui, "Use this folder").clicked()
+                                })
+                                .inner;
+                            if chosen {
+                                outcome = PickerOutcome::Chosen(self.current.clone());
+                            }
+                            if ui.button("Cancel").clicked() {
+                                outcome = PickerOutcome::Cancelled;
+                            }
+                            // The path takes the room the buttons leave.
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    let text = egui::RichText::new(&shown)
+                                        .color(palette.weak_text)
+                                        .small();
+                                    ui.add(egui::Label::new(text).truncate())
+                                        .on_hover_text(shown);
+                                },
+                            );
+                        });
                     });
                 });
             });

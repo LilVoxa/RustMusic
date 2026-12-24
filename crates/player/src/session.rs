@@ -10,6 +10,7 @@
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rustmusic_core::models::Track;
@@ -38,7 +39,7 @@ pub struct SavedQueue {
 /// A saved queue matched against the library, ready for [`Playback::restore`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct RestoredQueue {
-    pub tracks: Vec<Track>,
+    pub tracks: Vec<Arc<Track>>,
     pub order: Vec<usize>,
     pub position: Option<usize>,
     pub elapsed: Duration,
@@ -86,9 +87,9 @@ impl SavedQueue {
     /// Matches the saved tracks with the library (`lookup` finds a track by path). Tracks that
     /// are gone are dropped. When the current track is gone, the tracks that came after it are
     /// kept, with none current. `None` when nothing is left.
-    pub fn resolve(&self, lookup: impl Fn(&str) -> Option<Track>) -> Option<RestoredQueue> {
+    pub fn resolve(&self, lookup: impl Fn(&str) -> Option<Arc<Track>>) -> Option<RestoredQueue> {
         let count = self.tracks.len();
-        let found: Vec<Option<Track>> = self.tracks.iter().map(|path| lookup(path)).collect();
+        let found: Vec<Option<Arc<Track>>> = self.tracks.iter().map(|path| lookup(path)).collect();
         // The saved play order, or the list order when it is not a permutation.
         let mut seen = vec![false; count];
         let valid = self.order.len() == count
@@ -218,8 +219,8 @@ mod tests {
     }
 
     /// A library holding the tracks named, looked up by path.
-    fn library(names: &[&str]) -> impl Fn(&str) -> Option<Track> {
-        let tracks: Vec<Track> = names.iter().map(|name| track(name)).collect();
+    fn library(names: &[&str]) -> impl Fn(&str) -> Option<Arc<Track>> {
+        let tracks: Vec<Arc<Track>> = names.iter().map(|name| Arc::new(track(name))).collect();
         move |path| tracks.iter().find(|track| track.path == path).cloned()
     }
 

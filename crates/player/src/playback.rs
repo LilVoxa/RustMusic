@@ -4,6 +4,7 @@
 //! output only plays one file at a time. Tests drive it with a fake output.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use rustmusic_core::models::Track;
@@ -60,7 +61,7 @@ pub enum Status {
 /// The queue, the output and the playback state.
 pub struct Playback {
     output: Box<dyn AudioOutput>,
-    queue: Queue<Track>,
+    queue: Queue<Arc<Track>>,
     status: Status,
     volume: f32,
     muted: bool,
@@ -106,12 +107,12 @@ impl Playback {
         self.output.is_available()
     }
 
-    pub fn queue(&self) -> &Queue<Track> {
+    pub fn queue(&self) -> &Queue<Arc<Track>> {
         &self.queue
     }
 
     /// The current track, playing, paused or stopped.
-    pub fn current(&self) -> Option<&Track> {
+    pub fn current(&self) -> Option<&Arc<Track>> {
         self.queue.current()
     }
 
@@ -155,7 +156,7 @@ impl Playback {
     }
 
     /// Plays `tracks` from the one at `start`, and queues the rest of them.
-    pub fn play_list(&mut self, tracks: Vec<Track>, start: usize) {
+    pub fn play_list(&mut self, tracks: Vec<Arc<Track>>, start: usize) {
         self.queue.set_items(tracks, start);
         self.start_fresh();
     }
@@ -165,7 +166,7 @@ impl Playback {
     /// item, playback is stopped and play starts the first upcoming track.
     pub fn restore(
         &mut self,
-        tracks: Vec<Track>,
+        tracks: Vec<Arc<Track>>,
         order: Vec<usize>,
         position: Option<usize>,
         elapsed: Duration,
@@ -184,7 +185,7 @@ impl Playback {
 
     /// Removes the upcoming track `offset` places after the current one; it never interrupts
     /// the current track.
-    pub fn remove_upcoming(&mut self, offset: usize) -> Option<Track> {
+    pub fn remove_upcoming(&mut self, offset: usize) -> Option<Arc<Track>> {
         self.queue.remove_upcoming(offset)
     }
 
@@ -204,7 +205,7 @@ impl Playback {
     }
 
     /// Queues `track` to play right after the current one. With an empty queue, it plays now.
-    pub fn play_next(&mut self, track: Track) {
+    pub fn play_next(&mut self, track: Arc<Track>) {
         if self.queue.is_empty() {
             self.play_list(vec![track], 0);
         } else {
@@ -213,7 +214,7 @@ impl Playback {
     }
 
     /// Queues `track` after everything else. With an empty queue, it plays now.
-    pub fn add_to_queue(&mut self, track: Track) {
+    pub fn add_to_queue(&mut self, track: Arc<Track>) {
         if self.queue.is_empty() {
             self.play_list(vec![track], 0);
         } else {
@@ -503,16 +504,20 @@ mod tests {
 
     use crate::testing::{FakeLog, FakeOutput};
 
-    fn track(name: &str, format: &str) -> Track {
+    fn track(name: &str, format: &str) -> Arc<Track> {
         let info = FileInfo {
             title: Some(name.to_uppercase()),
             duration_ms: Some(180_000),
             ..FileInfo::default()
         };
-        track_from(Path::new(&format!("/m/{name}.{format}")), 1, &info)
+        Arc::new(track_from(
+            Path::new(&format!("/m/{name}.{format}")),
+            1,
+            &info,
+        ))
     }
 
-    fn tracks(names: &[&str]) -> Vec<Track> {
+    fn tracks(names: &[&str]) -> Vec<Arc<Track>> {
         names.iter().map(|name| track(name, "mp3")).collect()
     }
 

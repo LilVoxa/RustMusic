@@ -16,7 +16,7 @@ mod parts;
 mod rows;
 mod sections;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -36,6 +36,8 @@ use crate::widgets;
 const TEXTURE_SIDE: u32 = 128;
 /// How many cover textures are kept.
 const TEXTURE_LIMIT: usize = 192;
+/// How long the cover textures outlive the page being hidden.
+const TEXTURES_KEPT_HIDDEN: Duration = Duration::from_secs(30);
 /// How often the window redraws while a notice of Flacora shows: its engine times them on a
 /// clock that only runs while frames are drawn.
 const NOTICE_TICK: Duration = Duration::from_millis(200);
@@ -151,10 +153,11 @@ enum Wanted {
 /// decodes them; a texture is made from its pixels, scaled down, the first time it is drawn.
 #[derive(Default)]
 struct Covers {
-    textures: HashMap<String, TextureHandle>,
-    /// The textures' keys, oldest first.
-    order: VecDeque<String>,
+    /// Each texture with the frame it was last drawn in.
+    textures: HashMap<String, (TextureHandle, u64)>,
     wanted: Vec<Wanted>,
+    /// Flacora's covers made into textures this frame: its decoded copy is then let go.
+    made: Vec<String>,
 }
 
 impl Covers {
@@ -163,7 +166,9 @@ impl Covers {
             return Cover::Missing;
         };
         let key = cover.key();
-        if let Some(texture) = self.textures.get(key) {
+        let frame = ctx.cumulative_frame_nr();
+        if let Some((texture, drawn)) = self.textures.get_mut(key) {
+            *drawn = frame;
             return Cover::Ready(SizedTexture::from_handle(texture));
         }
         let image = match cover {
@@ -171,6 +176,12 @@ impl Covers {
             CoverRef::Catalog(url) => app.catalog.artwork(url),
         };
         let Some(image) = image else {
+            if let CoverRef::Cached(path) = cover
+                && app.cover_failed(path)
+            {
+                // Could not be read: asking again would read the disk on every frame.
+                return Cover::Missing;
+            }
             // Not loaded yet (Flacora itself drops a second request for the same cover).
             self.wanted.push(match cover {
                 CoverRef::Cached(path) => Wanted::Cached(path.to_owned()),
@@ -190,15 +201,34 @@ impl Covers {
         };
         let texture = ctx.load_texture(format!("flacora-{key}"), pixels, TextureOptions::LINEAR);
         let shown = Cover::Ready(SizedTexture::from_handle(&texture));
-        self.textures.insert(key.to_owned(), texture);
-        self.order.push_back(key.to_owned());
+        self.textures.insert(key.to_owned(), (texture, frame));
+        if let CoverRef::Cached(path) = cover {
+            self.made.push(path.to_owned());
+        }
+        self.evict(frame);
+        shown
+    }
+
+    /// Drops the least recently drawn textures over [`TEXTURE_LIMIT`]. One drawn in `frame`
+    /// stays: Flacora's decoded copy is already let go, so it could not be made again.
+    fn evict(&mut self, frame: u64) {
         while self.textures.len() > TEXTURE_LIMIT {
-            let Some(oldest) = self.order.pop_front() else {
+            let oldest = self
+                .textures
+                .iter()
+                .filter(|(_, (_, drawn))| *drawn < frame)
+                .min_by_key(|(_, (_, drawn))| *drawn)
+                .map(|(key, _)| key.clone());
+            let Some(oldest) = oldest else {
                 break;
             };
             self.textures.remove(&oldest);
         }
-        shown
+    }
+
+    /// Drops every texture; they are made again when drawn.
+    fn clear(&mut self) {
+        self.textures.clear();
     }
 }
 
@@ -234,6 +264,8 @@ pub struct FlacoraState {
     covers: Covers,
     /// Whether the page was drawn in the last frame.
     visible: bool,
+    /// When the page was last hidden, while its cover textures are still kept.
+    hidden_since: Option<Instant>,
     library_confirm_clear: bool,
     /// The kind of catalog results shown; all of them when `None`.
     catalog_kind: Option<CatalogKind>,
@@ -264,6 +296,8 @@ impl FlacoraState {
         music_folder: Option<PathBuf>,
     ) -> Self {
         let mut app = App::default();
+        // Many users never open the page: no cover is read before it is.
+        app.defer_covers();
         let repaint = ctx.clone();
         let waker: flacora::app::Waker = std::sync::Arc::new(move || repaint.request_repaint());
         let mut preparing = None;
@@ -302,6 +336,7 @@ impl FlacoraState {
             picker: None,
             covers: Covers::default(),
             visible: false,
+            hidden_since: None,
             library_confirm_clear: false,
             catalog_kind: None,
             collecting: None,
@@ -356,6 +391,26 @@ impl FlacoraState {
             ctx.request_repaint_after(NOTICE_TICK);
         }
         self.take_picked();
+        self.trim_covers(ctx, now);
+    }
+
+    /// Lets go of Flacora's copy of the covers made into textures, and drops the textures once
+    /// the page has been hidden for [`TEXTURES_KEPT_HIDDEN`].
+    fn trim_covers(&mut self, ctx: &egui::Context, now: Instant) {
+        for path in std::mem::take(&mut self.covers.made) {
+            self.app.forget_image(&path);
+        }
+        let Some(hidden_since) = self.hidden_since else {
+            return;
+        };
+        let hidden = now.duration_since(hidden_since);
+        if hidden >= TEXTURES_KEPT_HIDDEN {
+            self.covers.clear();
+            self.hidden_since = None;
+        } else {
+            // One frame then, to drop them even if nothing else redraws.
+            ctx.request_repaint_after(TEXTURES_KEPT_HIDDEN.saturating_sub(hidden));
+        }
     }
 
     /// Acts on the answer of the native dialog, once it has one. Looking is a short check
@@ -406,6 +461,13 @@ impl FlacoraState {
     pub(crate) fn set_visible(&mut self, visible: bool) {
         if visible && !self.visible && self.section() == Section::Library {
             self.app.refresh_library_files();
+        }
+        if visible {
+            // The first opening lets the covers load; later ones change nothing.
+            self.app.resume_covers();
+            self.hidden_since = None;
+        } else if self.visible {
+            self.hidden_since = Some(Instant::now());
         }
         self.visible = visible;
     }
@@ -596,7 +658,7 @@ impl PlayerApp {
     pub(crate) fn flacora_page(&mut self, ui: &mut Ui) {
         self.flacora.tabs(ui);
         ui.add_space(12.0);
-        let (reach, padding, _) = self.page_reach();
+        let (reach, padding) = self.page_reach();
         let music_folder = self.settings.music_folder.as_deref();
         let flacora = &mut self.flacora;
         let scrolled = widgets::edge_scroll(ui, reach, padding, |ui, margin| {
@@ -621,7 +683,9 @@ impl PlayerApp {
             match rustmusic_core::library::read_info(&path) {
                 Ok(info) => {
                     let size = std::fs::metadata(&path).map_or(0, |metadata| metadata.len());
-                    tracks.push(rustmusic_core::library::track_from(&path, size, &info));
+                    tracks.push(std::sync::Arc::new(rustmusic_core::library::track_from(
+                        &path, size, &info,
+                    )));
                 }
                 Err(error) => self.notify(format!("Could not play {}: {error}", path.display())),
             }
@@ -747,6 +811,24 @@ mod tests {
     }
 
     #[test]
+    fn flacora_covers_wait_for_the_page_and_are_let_go_once_textures() {
+        let mut app = App::default();
+        app.images(std::sync::Arc::new(|| {}));
+        let png = crate::fixture::cover_bytes(100.0, 0, 50, image::ImageFormat::Png).unwrap();
+        app.defer_covers();
+        app.load_image("a.png".to_owned(), png.clone());
+        assert!(app.images.is_empty(), "nothing before the page opens");
+        app.resume_covers();
+        app.load_image("a.png".to_owned(), png);
+        let image = app.images.get("a.png").unwrap().clone();
+        image.wait().unwrap();
+        let [width, height] = image.size().unwrap();
+        assert!(width.max(height) <= App::IMAGE_SIDE as u32, "decoded small");
+        app.forget_image("a.png");
+        assert!(app.images.is_empty());
+    }
+
+    #[test]
     fn large_covers_become_small_textures() {
         let pixels = vec![200_u8; 600 * 300 * 4];
         let small = texture_image(600, 300, pixels).unwrap();
@@ -759,5 +841,70 @@ mod tests {
         // Pixels that do not match the size are refused, not drawn.
         assert!(texture_image(64, 64, vec![0_u8; 16]).is_none());
         assert!(texture_image(0, 64, Vec::new()).is_none());
+    }
+
+    #[test]
+    fn an_unreadable_history_cover_is_not_asked_for_again() {
+        let ctx = egui::Context::default();
+        let mut app = App::default();
+        let mut covers = Covers::default();
+        let cover = Some(CoverRef::Cached("gone.jpg"));
+        assert!(matches!(covers.get(&ctx, &app, cover), Cover::Loading));
+        assert_eq!(covers.wanted.len(), 1);
+        covers.wanted.clear();
+
+        app.cover_unreadable("gone.jpg".to_owned());
+        assert!(matches!(covers.get(&ctx, &app, cover), Cover::Missing));
+        assert!(covers.wanted.is_empty(), "no new read");
+
+        // Forgotten: asked for again.
+        app.forget_image("gone.jpg");
+        assert!(matches!(covers.get(&ctx, &app, cover), Cover::Loading));
+
+        // Bounded.
+        for n in 0..App::COVER_FAILED_LIMIT + 10 {
+            app.cover_unreadable(format!("{n}.jpg"));
+        }
+        assert!(!app.cover_failed("0.jpg"));
+        assert!(app.cover_failed(&format!("{}.jpg", App::COVER_FAILED_LIMIT + 9)));
+    }
+
+    #[test]
+    fn textures_are_dropped_least_recently_drawn_first_and_never_this_frame() {
+        let ctx = egui::Context::default();
+        let mut covers = Covers::default();
+        let texture = |name: &str| {
+            ctx.load_texture(
+                name,
+                ColorImage::filled([1, 1], egui::Color32::RED),
+                TextureOptions::LINEAR,
+            )
+        };
+        for n in 0..TEXTURE_LIMIT {
+            covers
+                .textures
+                .insert(format!("{n}"), (texture("t"), n as u64));
+        }
+        // The oldest is drawn again, so the next oldest goes.
+        if let Some((_, drawn)) = covers.textures.get_mut("0") {
+            *drawn = 1000;
+        }
+        covers
+            .textures
+            .insert("new".to_owned(), (texture("t"), 1000));
+        covers.evict(1000);
+        assert_eq!(covers.textures.len(), TEXTURE_LIMIT);
+        assert!(covers.textures.contains_key("0"));
+        assert!(!covers.textures.contains_key("1"));
+
+        // All drawn this frame: none is dropped, even over the limit.
+        for (_, drawn) in covers.textures.values_mut() {
+            *drawn = 2000;
+        }
+        covers
+            .textures
+            .insert("more".to_owned(), (texture("t"), 2000));
+        covers.evict(2000);
+        assert_eq!(covers.textures.len(), TEXTURE_LIMIT + 1);
     }
 }

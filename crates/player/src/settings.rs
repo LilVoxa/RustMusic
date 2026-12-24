@@ -54,6 +54,8 @@ pub struct Settings {
     pub auto_update: bool,
     /// Whether the Discord program on this computer is told what is playing (Rich Presence).
     pub discord_presence: bool,
+    /// Solid panes instead of glass.
+    pub reduce_transparency: bool,
 }
 
 impl Default for Settings {
@@ -69,6 +71,7 @@ impl Default for Settings {
             auto_scan: true,
             auto_update: true,
             discord_presence: true,
+            reduce_transparency: false,
         }
     }
 }
@@ -232,6 +235,7 @@ mod tests {
             auto_scan: false,
             auto_update: false,
             discord_presence: false,
+            reduce_transparency: true,
         };
         settings.save(&path).unwrap();
         let (read, warning) = Settings::load(&path);
@@ -275,7 +279,7 @@ mod tests {
     fn a_settings_file_of_an_older_version_turns_the_automatic_scan_on() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
-        // The settings file of 5.1.0, without `auto_scan`.
+        // An older settings file, without `auto_scan`.
         std::fs::write(
             &path,
             r#"{"music_folder": "/music", "online": false, "theme": "light", "volume": 0.5,
@@ -293,7 +297,7 @@ mod tests {
     fn a_settings_file_of_an_older_version_turns_automatic_updates_on() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
-        // The settings file of 5.2.0, without `auto_update`.
+        // An older settings file, without `auto_update`.
         std::fs::write(
             &path,
             r#"{"music_folder": "/music", "online": true, "theme": "dark", "volume": 0.5,
@@ -311,7 +315,7 @@ mod tests {
     fn a_settings_file_of_an_older_version_turns_discord_presence_on() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
-        // The settings file of 5.3.2, without `discord_presence`.
+        // An older settings file, without `discord_presence`.
         std::fs::write(
             &path,
             r#"{"online": true, "theme": "dark", "volume": 0.5, "auto_scan": true,

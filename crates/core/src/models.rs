@@ -1,4 +1,9 @@
-//! Objects answered to clients as JSON (`snake_case` field names).
+//! The library objects, and objects answered to clients as JSON (`snake_case` field names).
+//!
+//! Tracks and albums are shared through `Arc`, so a large library holds each one once. The
+//! server writes their JSON itself and adds the addresses of its routes.
+
+use std::sync::Arc;
 
 use serde::Serialize;
 
@@ -6,7 +11,7 @@ use serde::Serialize;
 ///
 /// Tag fields are `null` when the tag is missing; `title` falls back to the file name without
 /// its extension. Audio properties are `null` when the file does not say.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Track {
     pub id: String,
     pub path: String,
@@ -25,16 +30,10 @@ pub struct Track {
     /// Lower-case file extension, such as `flac`.
     pub format: String,
     pub size_bytes: u64,
-    /// Relative address of `GET /stream` for this file.
-    pub stream_url: String,
-    /// Relative address of `GET /cover` for this file.
-    pub cover_url: String,
-    /// Relative address of `GET /lookup` for this file.
-    pub lookup_url: String,
 }
 
 /// An album: tracks sharing an album name and album artist.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Album {
     pub id: String,
     pub name: String,
@@ -42,19 +41,18 @@ pub struct Album {
     pub year: Option<u32>,
     pub track_count: usize,
     pub duration_ms: u64,
-    pub cover_url: String,
-    pub tracks: Vec<Track>,
+    pub tracks: Vec<Arc<Track>>,
 }
 
 /// An artist: a track artist or album artist name.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Artist {
     pub id: String,
     pub name: String,
     pub track_count: usize,
     pub album_count: usize,
-    pub albums: Vec<Album>,
-    pub loose_tracks: Vec<Track>,
+    pub albums: Vec<Arc<Album>>,
+    pub loose_tracks: Vec<Arc<Track>>,
 }
 
 /// An audio file that could not be read.

@@ -592,6 +592,14 @@ impl OnlineClient {
         })
     }
 
+    /// The same client keeping at most `max_bytes` of downloaded covers in memory. The player
+    /// keeps its covers on disk itself, so it passes 0; "no cover" answers are still kept.
+    #[must_use]
+    pub fn with_image_cache_bytes(mut self, max_bytes: u64) -> Self {
+        self.images = TtlCache::with_max_weight(limits::IMAGE_ENTRIES, max_bytes);
+        self
+    }
+
     /// The front cover of the album, from the Cover Art Archive. Every failure gives `None`.
     pub async fn cover(&self, artist: &str, album: &str) -> Option<Arc<CoverImage>> {
         self.try_cover(artist, album).await.ok().flatten()

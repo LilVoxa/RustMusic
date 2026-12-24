@@ -9,7 +9,8 @@ use eframe::egui::{
 };
 
 use crate::covers::Cover;
-use crate::theme::{Palette, Weight, font};
+use crate::glass;
+use crate::theme::{CARD_RADIUS, MOTION, PANEL_RADIUS, Palette, ROW_RADIUS, Weight, font};
 
 /// The icons of the player.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -381,10 +382,79 @@ pub fn edge_scroll<R>(
             rect.bottom() + f32::from(reach.bottom),
         ),
     );
-    ui.scope_builder(egui::UiBuilder::new().max_rect(wide), |ui| {
-        show(ui, padding)
-    })
-    .inner
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(wide));
+    let shown = show(&mut child, padding);
+    // Only the space it was given counts as used: what comes next starts where this did, not
+    // at the outer edge.
+    let used = child.min_rect();
+    ui.advance_cursor_after_rect(Rect::from_x_y_ranges(rect.x_range(), used.y_range()));
+    shown
+}
+
+/// A pane of glass at a side of the window, over the page (so that the page is behind its
+/// glass, not in front). `light` is the light behind the window, stronger under the pane: that
+/// is what gives the glass its colour.
+pub fn pane<R>(
+    ui: &Ui,
+    name: &str,
+    rect: Rect,
+    light: Color32,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let palette = palette(ui);
+    paint_light_under(ui.painter(), rect, light, &palette);
+    egui::Area::new(egui::Id::unique(name))
+        .order(egui::Order::Middle)
+        .fixed_pos(rect.min)
+        .constrain(false)
+        .fade_in(false)
+        .show(ui.ctx(), |ui| {
+            ui.allocate_exact_size(rect.size(), Sense::hover());
+            glass::surface(
+                ui.painter(),
+                egui::Id::unique(name),
+                rect,
+                f32::from(PANEL_RADIUS),
+                glass::Kind::Panel,
+                &palette,
+            );
+            add_contents(ui)
+        })
+        .inner
+}
+
+/// Paints soft light in the hues of `tint` where a pane of glass goes, brighter than text
+/// could stand on: the glass holds its brightness back.
+fn paint_light_under(painter: &Painter, rect: Rect, tint: Color32, palette: &Palette) {
+    let dark = palette.background.r() < 128;
+    let hue = |degrees: f32, value: f32| {
+        let mut hsva = egui::ecolor::HsvaGamma::from(tint);
+        hsva.h = (hsva.h + degrees / 360.0).rem_euclid(1.0);
+        hsva.s = if dark {
+            hsva.s.min(0.85)
+        } else {
+            hsva.s.min(0.4)
+        };
+        hsva.v = if dark { value } else { 1.0 };
+        Color32::from(hsva)
+    };
+    let mut mesh = egui::Mesh::default();
+    // Inside the rounded corners, so that none of it shows around the glass.
+    let rect = rect.shrink(f32::from(PANEL_RADIUS) * 0.3);
+    for (y, left, right) in [
+        (0.0, hue(0.0, 0.85), hue(28.0, 0.6)),
+        (0.45, hue(-24.0, 0.45), hue(0.0, 0.35)),
+        (1.0, hue(30.0, 0.3), hue(-30.0, 0.5)),
+    ] {
+        mesh.colored_vertex(at(rect, 0.0, y), left);
+        mesh.colored_vertex(at(rect, 1.0, y), right);
+    }
+    for row in 0..2_u32 {
+        let corner = row * 2;
+        mesh.add_triangle(corner, corner + 1, corner + 2);
+        mesh.add_triangle(corner + 1, corner + 3, corner + 2);
+    }
+    painter.add(Shape::mesh(mesh));
 }
 
 /// The rule for the mouse cursor: everything that acts on one click shows the pointing hand
@@ -395,6 +465,50 @@ pub fn hand_on_hover(response: &Response) {
     if response.hovered() {
         response.ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
+}
+
+/// How far a widget is into being pointed at and into being pressed, from 0 to 1. Both follow
+/// the pointer with a short ease; once settled, no further frame is asked for.
+fn liveliness(response: &Response) -> (f32, f32) {
+    let ctx = &response.ctx;
+    let hover = ctx.animate_bool_with_time_and_easing(
+        response.id.with("hover"),
+        response.hovered(),
+        MOTION,
+        egui::emath::easing::cubic_out,
+    );
+    let press = ctx.animate_bool_with_time_and_easing(
+        response.id.with("press"),
+        response.is_pointer_button_down_on(),
+        MOTION,
+        egui::emath::easing::cubic_out,
+    );
+    (hover, press)
+}
+
+/// The ground of a button: a capsule (or `radius`) that lights up under the pointer, gives way
+/// a little when pressed, and has a thin light along its edge. Returns the rectangle drawn.
+fn paint_control(
+    painter: &Painter,
+    rect: Rect,
+    radius: f32,
+    fill: Color32,
+    (hover, press): (f32, f32),
+    palette: &Palette,
+) -> Rect {
+    let rect = rect.shrink2(vec2(rect.height() * 0.04, rect.height() * 0.03) * press);
+    let corners = CornerRadius::same(radius.min(rect.height() / 2.0) as u8);
+    painter.rect_filled(rect, corners, fill);
+    if hover > 0.0 {
+        painter.rect_filled(rect, corners, palette.hover.gamma_multiply(hover));
+    }
+    painter.rect_stroke(
+        rect,
+        corners,
+        Stroke::new(1.0, palette.glint),
+        StrokeKind::Inside,
+    );
+    rect
 }
 
 /// A borderless button showing `icon`, named `label` for screen readers and tests, with `label`
@@ -442,10 +556,13 @@ pub fn paint_icon_button(
             IconLook::Plain if hovered => palette.text,
             IconLook::Plain => palette.weak_text,
         };
-        if hovered && matches!(look, IconLook::Plain | IconLook::On) {
-            painter.circle_filled(rect.center(), size / 2.0, palette.hover);
+        let (hover, press) = liveliness(response);
+        if hover > 0.0 && ui.is_enabled() && look != IconLook::Strong {
+            let disc = palette.selected.gamma_multiply(hover);
+            painter.circle_filled(rect.center(), size / 2.0, disc);
         }
-        let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(size * scale));
+        let glyph = size * scale * (1.0 - 0.1 * press);
+        let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(glyph));
         paint_icon(painter, icon_rect, icon, colour);
         if look == IconLook::On {
             painter.circle_filled(
@@ -471,7 +588,7 @@ pub fn pill_button(
     let (fill, colour) = if primary {
         (palette.accent, palette.on_accent)
     } else {
-        (palette.raised2, palette.accent_text)
+        (palette.control, palette.accent_text)
     };
     let font = font(Weight::Semibold, 15.0);
     let galley = ui.painter().layout_no_wrap(text.to_owned(), font, colour);
@@ -481,14 +598,17 @@ pub fn pill_button(
     response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
-        let fill = if !enabled {
-            fill.gamma_multiply(0.4)
-        } else if response.hovered() {
-            fill.gamma_multiply(if primary { 1.12 } else { 1.25 })
-        } else {
+        let fill = if enabled {
             fill
+        } else {
+            fill.gamma_multiply(0.4)
         };
-        painter.rect_filled(rect, CornerRadius::same(20), fill);
+        let lively = if enabled {
+            liveliness(&response)
+        } else {
+            (0.0, 0.0)
+        };
+        paint_control(painter, rect, 20.0, fill, lively, &palette);
         let content = galley.size().x + icon_width;
         let mut x = rect.center().x - content / 2.0;
         let colour = if enabled {
@@ -527,23 +647,23 @@ pub fn chip(ui: &mut Ui, text: &str, chosen: bool) -> Response {
     let (fill, colour) = if chosen {
         (palette.accent, palette.on_accent)
     } else {
-        (palette.raised2, palette.text)
+        (palette.control, palette.text)
     };
     let galley = ui
         .painter()
         .layout_no_wrap(text.to_owned(), font(Weight::Medium, 13.0), colour);
     let (rect, response) =
         ui.allocate_exact_size(vec2(galley.size().x + 26.0, 28.0), Sense::click());
-    response.widget_info(|| WidgetInfo::selected(Role::Button, true, chosen, text));
+    let enabled = ui.is_enabled();
+    response.widget_info(|| WidgetInfo::selected(Role::Button, enabled, chosen, text));
     if ui.is_rect_visible(rect) {
-        // A little brighter under the pointer, as the pill buttons.
-        let fill = if response.hovered() && !chosen {
-            fill.gamma_multiply(1.25)
-        } else {
-            fill
-        };
         let painter = ui.painter();
-        painter.rect_filled(rect, CornerRadius::same(14), fill);
+        let lively = if chosen {
+            (0.0, 0.0)
+        } else {
+            liveliness(&response)
+        };
+        paint_control(painter, rect, 14.0, fill, lively, &palette);
         painter.galley(rect.center() - galley.size() / 2.0, galley, colour);
     }
     // The chosen one does nothing when clicked again.
@@ -586,20 +706,10 @@ pub fn dropdown(ui: &mut Ui, label: &str, options: &[&str], chosen: usize) -> Op
     });
     let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
     if ui.is_rect_visible(rect) {
-        // The fill, the corners and the line under the pointer of the theme's buttons.
-        let visuals = if open {
-            ui.visuals().widgets.hovered
-        } else {
-            *ui.style().interact(&response)
-        };
         let painter = ui.painter();
-        painter.rect(
-            rect,
-            visuals.corner_radius,
-            visuals.weak_bg_fill,
-            visuals.bg_stroke,
-            StrokeKind::Inside,
-        );
+        let (hover, press) = liveliness(&response);
+        let lively = (if open { 1.0 } else { hover }, press);
+        paint_control(painter, rect, 15.0, palette.control, lively, &palette);
         painter.galley(
             pos2(rect.left() + 14.0, rect.center().y - galley.size().y / 2.0),
             galley,
@@ -613,7 +723,7 @@ pub fn dropdown(ui: &mut Ui, label: &str, options: &[&str], chosen: usize) -> Op
     }
     hand_on_hover(&response);
     let mut picked = None;
-    egui::Popup::menu(&response).show(|ui| {
+    glass_menu(egui::Popup::menu(&response), |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         // As wide as its longest option, and never narrower than the other menus.
         let widest = options
@@ -652,18 +762,12 @@ pub fn text_field(ui: &mut Ui, edit: egui::TextEdit<'_>, icon: Icon, width: f32)
     /// Where the text starts: after the padding, the icon and a gap.
     const TEXT_LEFT: i8 = 39;
     let palette = palette(ui);
-    // As the search field: on the light page the light grey of the panels, on the dark one a
-    // raised grey.
-    let fill = if ui.visuals().dark_mode {
-        palette.raised
-    } else {
-        palette.surface
-    };
     let radius = CornerRadius::same((TEXT_FIELD_HEIGHT / 2.0) as u8);
     // With a frame of its own, the margin belongs to the frame: it centres one line of the
     // body font in the field's height.
     let frame = egui::Frame::new()
-        .fill(fill)
+        .fill(palette.control)
+        .stroke(Stroke::new(1.0, palette.glint))
         .corner_radius(radius)
         .inner_margin(egui::Margin {
             left: TEXT_LEFT,
@@ -745,12 +849,164 @@ pub fn paint_shadow(painter: &Painter, rect: Rect, radius: u8, blur: u8, palette
     painter.add(shadow.as_shape(rect, CornerRadius::same(radius)));
 }
 
-/// Paints a side panel that fills its side of the window (the sidebar, the queue): a flat
-/// surface, with a one-pixel line in the separator colour along `edge_x`, its side facing the
-/// page.
-pub fn paint_side_panel(painter: &Painter, rect: Rect, edge_x: f32, palette: &Palette) {
-    painter.rect_filled(rect, CornerRadius::ZERO, palette.surface);
-    painter.vline(edge_x, rect.y_range(), Stroke::new(1.0, palette.separator));
+/// Paints the light behind the page: `tint` (the colour of the cover) glows from the corner at
+/// the top left and fades into the background, a little of its neighbouring hues beside it. It
+/// is what the glass above has to bend.
+pub fn paint_backdrop(painter: &Painter, rect: Rect, tint: Color32, palette: &Palette) {
+    let colours = backdrop_colours(tint, palette);
+    let mut mesh = egui::Mesh::default();
+    for (row, line) in colours.iter().enumerate() {
+        for (column, colour) in line.iter().enumerate() {
+            mesh.colored_vertex(at(rect, column as f32 / 2.0, row as f32 / 2.0), *colour);
+        }
+    }
+    for row in 0..2_u32 {
+        for column in 0..2_u32 {
+            let corner = row * 3 + column;
+            mesh.add_triangle(corner, corner + 1, corner + 3);
+            mesh.add_triangle(corner + 1, corner + 4, corner + 3);
+        }
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
+/// Lets the page fade out under the bar at the top: the light behind it again, over the top
+/// `height` points of `window` and the width of `page`, thinner towards the bottom.
+pub fn paint_top_fade(
+    painter: &Painter,
+    window: Rect,
+    page: egui::Rangef,
+    height: f32,
+    tint: Color32,
+    palette: &Palette,
+) {
+    let [[left, middle, right], ..] = backdrop_colours(tint, palette);
+    let half = window.center().x;
+    let mut columns = vec![page.min];
+    if page.min < half && half < page.max {
+        columns.push(half);
+    }
+    columns.push(page.max);
+    let mut mesh = egui::Mesh::default();
+    for (index, x) in columns.into_iter().enumerate() {
+        let across = (x - window.left()) / window.width().max(1.0) * 2.0;
+        let colour = if across < 1.0 {
+            left.lerp_to_gamma(middle, across)
+        } else {
+            middle.lerp_to_gamma(right, across - 1.0)
+        };
+        for (down, strength) in [(0.0, 0.94), (0.6, 0.7), (1.0, 0.0)] {
+            let point = pos2(x, window.top() + height * down);
+            mesh.colored_vertex(point, colour.gamma_multiply(strength));
+        }
+        if index > 0 {
+            let corner = index as u32 * 3;
+            for row in [corner, corner + 1] {
+                mesh.add_triangle(row - 3, row, row - 2);
+                mesh.add_triangle(row, row + 1, row - 2);
+            }
+        }
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
+/// The light behind the page at three by three points of the window; the graphics card blends
+/// between them. `tint` is toned so that text stays readable on every one of them.
+fn backdrop_colours(tint: Color32, palette: &Palette) -> [[Color32; 3]; 3] {
+    let dark = palette.background.r() < 128;
+    let turned = |degrees: f32| {
+        let mut hsva = egui::ecolor::HsvaGamma::from(tint);
+        hsva.h = (hsva.h + degrees / 360.0).rem_euclid(1.0);
+        if dark {
+            hsva.s = hsva.s.min(0.8);
+            hsva.v = hsva.v.min(0.38);
+        } else {
+            hsva.s = hsva.s.min(0.26);
+            hsva.v = 0.96;
+        }
+        Color32::from(hsva)
+    };
+    let blend =
+        |degrees: f32, amount: f32| palette.background.lerp_to_gamma(turned(degrees), amount);
+    [
+        [blend(0.0, 0.62), blend(24.0, 0.4), blend(50.0, 0.26)],
+        [blend(-18.0, 0.34), blend(0.0, 0.2), blend(30.0, 0.1)],
+        [blend(-40.0, 0.22), blend(0.0, 0.06), palette.background],
+    ]
+}
+
+/// The room between the edge of a menu and its items.
+const MENU_PADDING: i8 = 6;
+
+/// Shows a menu on glass.
+pub fn glass_menu<R>(
+    popup: egui::Popup<'_>,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> Option<egui::InnerResponse<R>> {
+    popup.frame(egui::Frame::NONE).show(|ui| {
+        let padding = egui::Margin::same(MENU_PADDING);
+        glass_frame(ui, CARD_RADIUS, padding, add_contents).inner
+    })
+}
+
+/// A frame of glass around the contents of a popup, a dialog or a notice.
+pub fn glass_frame<R>(
+    ui: &mut Ui,
+    radius: u8,
+    padding: egui::Margin,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<R> {
+    // Its place in the painting order is taken before the contents; its size is known after.
+    let place = ui.painter().add(Shape::Noop);
+    let id = ui.next_auto_id().with("glass");
+    let shown = egui::Frame::NONE
+        .inner_margin(padding)
+        .show(ui, add_contents);
+    let painter = ui.painter();
+    if painter.is_visible() {
+        let (rect, kind) = (shown.response.rect, glass::Kind::Popup);
+        let palette = palette(ui);
+        let shape = glass::shape(ui.ctx(), id, rect, f32::from(radius), kind, &palette);
+        painter.set(place, shape);
+    }
+    shown
+}
+
+/// A dialog in the middle of the window: `title` with a cross named `close` beside it, and the
+/// contents under them. Without a height in `size` it is as high as its contents. Its cross,
+/// Escape and a click outside it close it; returns where it is, or `None` once closed.
+pub fn dialog(
+    ctx: &egui::Context,
+    title: &str,
+    close: &str,
+    size: Vec2,
+    add_contents: impl FnOnce(&mut Ui),
+) -> Option<Rect> {
+    const PADDING: i8 = 20;
+    let inner = size - Vec2::splat(2.0 * f32::from(PADDING));
+    let mut closed = false;
+    let modal = egui::Modal::new(egui::Id::unique(("dialog", title)))
+        .frame(egui::Frame::NONE)
+        .backdrop_color(Color32::from_black_alpha(70))
+        .show(ctx, |ui| {
+            glass_frame(ui, PANEL_RADIUS, egui::Margin::same(PADDING), |ui| {
+                ui.set_width(inner.x);
+                if inner.y > 0.0 {
+                    ui.set_height(inner.y);
+                }
+                ui.horizontal(|ui| {
+                    section_heading(ui, title, None);
+                    let end = egui::Layout::right_to_left(egui::Align::Center);
+                    ui.with_layout(end, |ui| {
+                        let look = IconLook::Plain;
+                        closed = icon_button(ui, Icon::Close, close, 28.0, look).clicked();
+                    });
+                });
+                ui.add_space(8.0);
+                add_contents(ui);
+            });
+        });
+    (!closed && !modal.should_close()).then_some(modal.response.rect)
 }
 
 /// Paints a cover in `rect`: the image when it is ready, otherwise a placeholder with a note.
@@ -804,7 +1060,8 @@ pub fn row(ui: &mut Ui, height: f32, label: &str, selected: bool) -> (Rect, Resp
             None
         };
         if let Some(fill) = fill {
-            ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+            let corners = CornerRadius::same(ROW_RADIUS);
+            ui.painter().rect_filled(rect, corners, fill);
         }
     }
     hand_on_hover(&response);
@@ -867,15 +1124,15 @@ pub fn menu_item(ui: &mut Ui, text: &str) -> Response {
 /// in use, which has a tick at its right end.
 fn menu_row(ui: &mut Ui, text: &str, width: f32, chosen: Option<bool>) -> Response {
     let palette = palette(ui);
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 28.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 32.0), Sense::click());
     response.widget_info(|| match chosen {
-        Some(chosen) => WidgetInfo::selected(Role::Button, true, chosen, text),
-        None => WidgetInfo::labeled(Role::Button, true, text),
+        Some(chosen) => WidgetInfo::selected(Role::Button, ui.is_enabled(), chosen, text),
+        None => WidgetInfo::labeled(Role::Button, ui.is_enabled(), text),
     });
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         if response.hovered() {
-            painter.rect_filled(rect, CornerRadius::same(6), palette.selected);
+            painter.rect_filled(rect, CornerRadius::same(ROW_RADIUS), palette.selected);
         }
         painter.text(
             pos2(rect.left() + 10.0, rect.center().y),
@@ -966,8 +1223,26 @@ pub fn section_heading(ui: &mut Ui, text: &str, link: Option<&str>) -> Response 
     response
 }
 
+/// How many steps the left and right arrow keys ask a slider for, while it has the keyboard.
+pub fn arrow_steps(ui: &Ui, slider: &Response) -> f32 {
+    if !slider.has_focus() {
+        return 0.0;
+    }
+    // Otherwise egui moves the focus to the next control with them.
+    let keep = egui::EventFilter {
+        horizontal_arrows: true,
+        ..Default::default()
+    };
+    ui.memory_mut(|memory| memory.set_focus_lock_filter(slider.id, keep));
+    ui.input(|input| {
+        let presses = |key| input.num_presses(key) as f32;
+        presses(egui::Key::ArrowRight) - presses(egui::Key::ArrowLeft)
+    })
+}
+
 /// A thin rounded progress line with a knob that shows on hover or drag. `value` is changed
-/// by clicking or dragging; the response reports `changed`, `dragged` and `drag_stopped`.
+/// by clicking, dragging or the arrow keys; the response reports `changed`, `dragged` and
+/// `drag_stopped`.
 pub fn thin_slider(
     ui: &mut Ui,
     width: f32,
@@ -995,28 +1270,40 @@ pub fn thin_slider(
             response.mark_changed();
         }
     }
+    let steps = if enabled {
+        arrow_steps(ui, &response)
+    } else {
+        0.0
+    };
+    if steps != 0.0 {
+        *value = (*value + steps * max / 20.0).clamp(0.0, max);
+        response.mark_changed();
+    }
     let shown = f64::from(*value);
     response.widget_info(|| WidgetInfo::slider(enabled, shown, label));
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
-        let track = Rect::from_center_size(rect.center(), vec2(rect.width(), 3.0));
-        painter.rect_filled(track, CornerRadius::same(2), palette.raised2);
+        let (hover, _) = liveliness(&response);
+        // The line grows under the pointer.
+        let thickness = if enabled { 4.0 + 2.0 * hover } else { 4.0 };
+        let track = Rect::from_center_size(rect.center(), vec2(rect.width(), thickness));
+        painter.rect_filled(track, CornerRadius::same(3), palette.selected);
         let fraction = (*value / max).clamp(0.0, 1.0);
         let filled = Rect::from_min_max(
             track.min,
             pos2(track.left() + track.width() * fraction, track.bottom()),
         );
-        let active = enabled && (response.hovered() || response.dragged());
+        let active = enabled && (response.hovered() || response.dragged() || response.has_focus());
         let fill = if active {
             palette.accent
         } else {
             palette.text.gamma_multiply(0.85)
         };
         if enabled {
-            painter.rect_filled(filled, CornerRadius::same(2), fill);
+            painter.rect_filled(filled, CornerRadius::same(3), fill);
         }
         if active {
-            painter.circle_filled(pos2(filled.right(), track.center().y), 6.0, palette.text);
+            painter.circle_filled(pos2(filled.right(), track.center().y), 7.0, Color32::WHITE);
         }
     }
     // A click jumps to the place clicked.
@@ -1037,7 +1324,8 @@ pub fn switch(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
         response.mark_changed();
     }
     let state = *on;
-    response.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, state, label));
+    let enabled = ui.is_enabled();
+    response.widget_info(|| WidgetInfo::selected(Role::CheckBox, enabled, state, label));
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         painter.text(
@@ -1049,20 +1337,24 @@ pub fn switch(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
         );
         let track =
             Rect::from_center_size(pos2(rect.right() - 26.0, rect.center().y), vec2(50.0, 30.0));
-        // Brighter under the pointer, as the pill buttons.
-        let fill = match (state, response.hovered()) {
-            (true, false) => palette.accent,
-            (true, true) => palette.accent.gamma_multiply(1.12),
-            (false, false) => palette.raised2,
-            (false, true) => palette.raised2.gamma_multiply(1.25),
-        };
-        painter.rect_filled(track, CornerRadius::same(15), fill);
-        let knob_x = if state {
-            track.right() - 15.0
-        } else {
-            track.left() + 15.0
-        };
-        painter.circle_filled(pos2(knob_x, track.center().y), 12.5, Color32::WHITE);
+        let (hover, press) = liveliness(&response);
+        let on = ui.ctx().animate_bool_with_time_and_easing(
+            response.id.with("on"),
+            state,
+            MOTION * 1.6,
+            egui::emath::easing::cubic_out,
+        );
+        let corners = CornerRadius::same(15);
+        painter.rect_filled(track, corners, palette.selected);
+        painter.rect_filled(track, corners, palette.accent.gamma_multiply(on));
+        painter.rect_filled(track, corners, palette.hover.gamma_multiply(hover));
+        // The knob is a wide drop that stretches while it is held.
+        let knob = vec2(28.0 + 4.0 * press, 24.0);
+        let from = track.left() + 3.0 + knob.x / 2.0;
+        let to = track.right() - 3.0 - knob.x / 2.0;
+        let centre = pos2(egui::lerp(from..=to, on), track.center().y);
+        let knob = Rect::from_center_size(centre, knob);
+        painter.rect_filled(knob, CornerRadius::same(12), Color32::WHITE);
     }
     hand_on_hover(&response);
     response
@@ -1084,8 +1376,29 @@ pub fn segmented_sized<T: Copy + PartialEq>(
     let palette = palette(ui);
     let count = options.len() as f32;
     let (rect, _) = ui.allocate_exact_size(vec2(segment * count + 4.0, 32.0), Sense::hover());
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(9), palette.raised2);
+    let calm = (0.0, 0.0);
+    paint_control(ui.painter(), rect, 16.0, palette.control, calm, &palette);
+    // The raised part slides to the chosen segment.
+    if let Some(index) = options.iter().position(|(value, _)| *value == chosen) {
+        let place = ui.ctx().animate_value_with_time(
+            ui.scope_id()
+                .with(("segments", options.first().map(|(_, text)| *text))),
+            index as f32,
+            MOTION * 1.6,
+        );
+        let raised = Rect::from_min_size(
+            rect.min + vec2(2.0 + segment * place, 2.0),
+            vec2(segment, 28.0),
+        );
+        let fill = if ui.visuals().dark_mode {
+            Color32::from_rgb(0x5a, 0x5a, 0x60)
+        } else {
+            Color32::WHITE
+        };
+        paint_shadow(ui.painter(), raised, 14, 6, &palette);
+        ui.painter()
+            .rect_filled(raised, CornerRadius::same(14), fill);
+    }
     let mut clicked = None;
     for (index, (value, text)) in options.iter().enumerate() {
         let cell = Rect::from_min_size(
@@ -1094,18 +1407,11 @@ pub fn segmented_sized<T: Copy + PartialEq>(
         );
         let response = ui.interact(cell, ui.scope_id().with(("segment", *text)), Sense::click());
         let selected = *value == chosen;
-        response.widget_info(|| WidgetInfo::selected(Role::Button, true, selected, *text));
+        let enabled = ui.is_enabled();
+        response.widget_info(|| WidgetInfo::selected(Role::Button, enabled, selected, *text));
         let painter = ui.painter();
-        if selected {
-            paint_shadow(painter, cell, 7, 4, &palette);
-            let fill = if ui.visuals().dark_mode {
-                Color32::from_rgb(0x63, 0x63, 0x66)
-            } else {
-                Color32::WHITE
-            };
-            painter.rect_filled(cell, CornerRadius::same(7), fill);
-        } else if response.hovered() {
-            painter.rect_filled(cell, CornerRadius::same(7), palette.hover);
+        if !selected && response.hovered() {
+            painter.rect_filled(cell, CornerRadius::same(14), palette.hover);
         }
         // The chosen segment does nothing when clicked again.
         if !selected {
@@ -1123,4 +1429,31 @@ pub fn segmented_sized<T: Copy + PartialEq>(
         }
     }
     clicked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::tests::contrast;
+
+    #[test]
+    fn text_is_readable_on_the_light_of_any_cover() {
+        let steps = [0, 64, 128, 192, 255];
+        for palette in [Palette::DARK, Palette::LIGHT] {
+            for n in 0..125 {
+                let tint = Color32::from_rgb(steps[n / 25], steps[n / 5 % 5], steps[n % 5]);
+                for ground in backdrop_colours(tint, &palette).into_iter().flatten() {
+                    assert_eq!(ground.a(), 255);
+                    let least = |colour, limit| {
+                        let shown = contrast(colour, ground);
+                        assert!(shown >= limit, "{tint:?} on {ground:?}: {shown}");
+                    };
+                    least(palette.text, 7.0);
+                    least(palette.weak_text, 4.5);
+                    least(palette.faint_text, 3.0);
+                    least(palette.accent_text, 3.0);
+                }
+            }
+        }
+    }
 }

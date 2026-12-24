@@ -2,6 +2,16 @@
 //! fit across a width and how large they are. Pure functions, so that they can be tested
 //! without drawing anything.
 
+/// Space between the floating panes and the edges of the window.
+pub const SHELL_GAP: f32 = 10.0;
+/// Width the sidebar takes from the window: its pane and the gap on its left.
+pub const SIDEBAR_WIDTH: f32 = 240.0;
+/// Width the queue takes from the window: its pane and the gap on its right.
+pub const QUEUE_WIDTH: f32 = 330.0;
+/// Where the content of a page starts, under the bar at the top of the window; it scrolls
+/// under that bar.
+pub const PAGE_TOP: f32 = crate::titlebar::HEIGHT + 12.0;
+
 /// Narrowest and widest space around the content of the pages.
 const MARGIN_MIN: f32 = 24.0;
 const MARGIN_MAX: f32 = 48.0;

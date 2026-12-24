@@ -1,6 +1,7 @@
-//! The look of the player: a deep black dark theme (and a light one in the same language),
-//! hairline separators, rounded cards, one vivid red-pink accent, and the Inter typeface in
-//! real weights.
+//! The look of the player: a deep dark theme (and a light one in the same language) with a
+//! soft light in the colours of the cover behind everything, floating glass for what lies
+//! above the page ([`crate::glass`]), rounded shapes, one vivid red-pink accent, and the Inter
+//! typeface in real weights.
 
 use std::sync::Arc;
 
@@ -22,10 +23,14 @@ pub struct Palette {
     pub background: Color32,
     /// The sidebar and the queue panel.
     pub surface: Color32,
-    /// Cards, fields, the player bar, popups.
+    /// Cards and groups of settings, and popups without glass.
     pub raised: Color32,
-    /// One step above `raised` (secondary buttons, controls).
+    /// One step above `raised`.
     pub raised2: Color32,
+    /// Buttons, fields and tracks of sliders (translucent, so that they suit any ground).
+    pub control: Color32,
+    /// The thin light along the top of a button.
+    pub glint: Color32,
     /// Under the pointer (translucent).
     pub hover: Color32,
     /// A selected row or sidebar item (translucent).
@@ -48,30 +53,35 @@ pub struct Palette {
     pub positive: Color32,
     /// Shadows under cards and the player bar.
     pub shadow: Color32,
-    /// The floating player (painted at [`PILL_OPACITY`] over the page).
+    /// The floating player where there is no glass.
     pub pill: Color32,
+    /// The light behind the page when no cover gives a colour.
+    pub glow: Color32,
 }
 
 impl Palette {
     pub const DARK: Self = Self {
-        background: Color32::from_rgb(0x00, 0x00, 0x00),
-        surface: Color32::from_rgb(0x14, 0x14, 0x16),
+        background: Color32::from_rgb(0x0a, 0x0a, 0x0c),
+        surface: Color32::from_rgb(0x16, 0x16, 0x19),
         raised: Color32::from_rgb(0x1c, 0x1c, 0x1e),
         raised2: Color32::from_rgb(0x2c, 0x2c, 0x2e),
+        control: Color32::from_rgba_premultiplied(27, 27, 29, 29),
+        glint: Color32::from_rgba_premultiplied(30, 30, 30, 30),
         hover: Color32::from_rgba_premultiplied(15, 15, 15, 15),
         selected: Color32::from_rgba_premultiplied(26, 26, 26, 26),
         text: Color32::from_rgb(0xf5, 0xf5, 0xf7),
-        weak_text: Color32::from_rgb(0x98, 0x98, 0x9e),
-        faint_text: Color32::from_rgb(0x86, 0x86, 0x8b),
+        weak_text: Color32::from_rgb(0xad, 0xad, 0xb5),
+        faint_text: Color32::from_rgb(0x8e, 0x8e, 0x94),
         accent: Color32::from_rgb(0xdc, 0x1f, 0x3a),
-        accent_text: Color32::from_rgb(0xff, 0x5a, 0x6e),
+        accent_text: Color32::from_rgb(0xff, 0x70, 0x82),
         on_accent: Color32::from_rgb(0xff, 0xff, 0xff),
         separator: Color32::from_rgba_premultiplied(24, 24, 24, 24),
         placeholder: Color32::from_rgb(0x1c, 0x1c, 0x1e),
         warning: Color32::from_rgb(0xff, 0xb3, 0x40),
         positive: Color32::from_rgb(0x30, 0xd1, 0x58),
-        shadow: Color32::from_black_alpha(160),
+        shadow: Color32::from_black_alpha(120),
         pill: Color32::from_rgb(0x1e, 0x1e, 0x21),
+        glow: Color32::from_rgb(0x2a, 0x1c, 0x3c),
     };
 
     pub const LIGHT: Self = Self {
@@ -79,20 +89,23 @@ impl Palette {
         surface: Color32::from_rgb(0xf2, 0xf2, 0xf7),
         raised: Color32::from_rgb(0xf2, 0xf2, 0xf7),
         raised2: Color32::from_rgb(0xe5, 0xe5, 0xea),
+        control: Color32::from_black_alpha(15),
+        glint: Color32::from_rgba_premultiplied(150, 150, 150, 150),
         hover: Color32::from_black_alpha(13),
         selected: Color32::from_black_alpha(20),
         text: Color32::from_rgb(0x1d, 0x1d, 0x1f),
-        weak_text: Color32::from_rgb(0x63, 0x63, 0x68),
-        faint_text: Color32::from_rgb(0x6e, 0x6e, 0x73),
+        weak_text: Color32::from_rgb(0x4c, 0x4c, 0x52),
+        faint_text: Color32::from_rgb(0x64, 0x64, 0x69),
         accent: Color32::from_rgb(0xd0, 0x21, 0x3a),
-        accent_text: Color32::from_rgb(0xc8, 0x1e, 0x35),
+        accent_text: Color32::from_rgb(0xbe, 0x1a, 0x30),
         on_accent: Color32::from_rgb(0xff, 0xff, 0xff),
         separator: Color32::from_black_alpha(26),
         placeholder: Color32::from_rgb(0xe5, 0xe5, 0xea),
-        warning: Color32::from_rgb(0x9a, 0x52, 0x00),
+        warning: Color32::from_rgb(0x78, 0x3f, 0x00),
         positive: Color32::from_rgb(0x1a, 0x7f, 0x37),
         shadow: Color32::from_black_alpha(36),
         pill: Color32::from_rgb(0xf6, 0xf6, 0xf8),
+        glow: Color32::from_rgb(0xd9, 0xd3, 0xf2),
     };
 
     pub fn of(theme: Theme) -> Self {
@@ -103,10 +116,16 @@ impl Palette {
     }
 }
 
-/// Rounding of album covers in grids and shelves.
-pub const CARD_RADIUS: u8 = 10;
-/// How opaque the floating player is (egui cannot blur what is behind it).
-pub const PILL_OPACITY: f32 = 0.96;
+/// Rounding of the floating panels (the sidebar, the queue) and of dialogs.
+pub const PANEL_RADIUS: u8 = 22;
+/// Rounding of album covers in grids and shelves, of groups of settings and of menus.
+pub const CARD_RADIUS: u8 = 16;
+/// Rounding of rows, of small covers' grounds and of what lies inside a card.
+pub const ROW_RADIUS: u8 = 10;
+/// Rounding of the small covers in rows and in the player.
+pub const THUMB_RADIUS: u8 = 7;
+/// How long a hover, a press or a switch takes to settle, in seconds.
+pub const MOTION: f32 = 0.14;
 
 /// A weight of the interface font.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,8 +204,8 @@ fn visuals(theme: Theme) -> Visuals {
     visuals.panel_fill = palette.background;
     visuals.window_fill = palette.raised;
     visuals.window_stroke = Stroke::new(1.0, palette.separator);
-    visuals.window_corner_radius = CornerRadius::same(14);
-    visuals.menu_corner_radius = CornerRadius::same(10);
+    visuals.window_corner_radius = CornerRadius::same(PANEL_RADIUS);
+    visuals.menu_corner_radius = CornerRadius::same(CARD_RADIUS);
     visuals.window_shadow = egui::Shadow {
         offset: [0, 10],
         blur: 30,
@@ -196,7 +215,7 @@ fn visuals(theme: Theme) -> Visuals {
     visuals.popup_shadow = visuals.window_shadow;
     visuals.extreme_bg_color = palette.raised;
     visuals.faint_bg_color = palette.surface;
-    visuals.text_edit_bg_color = Some(palette.raised);
+    visuals.text_edit_bg_color = Some(palette.control);
     visuals.hyperlink_color = palette.accent_text;
     visuals.override_text_color = Some(palette.text);
     visuals.weak_text_color = Some(palette.weak_text);
@@ -205,15 +224,16 @@ fn visuals(theme: Theme) -> Visuals {
     visuals.warn_fg_color = palette.warning;
     visuals.slider_trailing_fill = true;
 
-    let radius = CornerRadius::same(8);
+    // Half of the height of a button: capsules.
+    let radius = CornerRadius::same(15);
     let widgets = &mut visuals.widgets;
     widgets.noninteractive.bg_stroke = Stroke::new(1.0, palette.separator);
     widgets.noninteractive.fg_stroke = Stroke::new(1.0, palette.text);
     for (state, fill) in [
-        (&mut widgets.inactive, palette.raised2),
-        (&mut widgets.hovered, palette.raised2),
-        (&mut widgets.active, palette.raised2),
-        (&mut widgets.open, palette.raised2),
+        (&mut widgets.inactive, palette.control),
+        (&mut widgets.hovered, palette.control),
+        (&mut widgets.active, palette.selected),
+        (&mut widgets.open, palette.selected),
     ] {
         state.bg_fill = fill;
         state.weak_bg_fill = fill;
@@ -286,12 +306,18 @@ fn scroll_style() -> egui::style::ScrollStyle {
         dormant_handle_opacity: 0.0,
         active_handle_opacity: 0.3,
         interact_handle_opacity: 0.55,
+        // A page fades under the bar at the top by itself; the rest scrolls on glass, which has
+        // no one colour to fade into.
+        fade: egui::style::ScrollFadeStyle {
+            strength: 0.0,
+            ..Default::default()
+        },
         ..egui::style::ScrollStyle::floating()
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Relative luminance of a colour (WCAG).
@@ -307,7 +333,7 @@ mod tests {
         0.2126 * channel(colour.r()) + 0.7152 * channel(colour.g()) + 0.0722 * channel(colour.b())
     }
 
-    fn contrast(a: Color32, b: Color32) -> f64 {
+    pub(crate) fn contrast(a: Color32, b: Color32) -> f64 {
         let (la, lb) = (luminance(a), luminance(b));
         (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
     }
@@ -349,56 +375,34 @@ mod tests {
         }
     }
 
-    /// `top` painted with `opacity` over `under`.
-    fn over(top: Color32, opacity: f32, under: Color32) -> Color32 {
-        let mix =
-            |a: u8, b: u8| (f32::from(a) * opacity + f32::from(b) * (1.0 - opacity)).round() as u8;
-        Color32::from_rgb(
-            mix(top.r(), under.r()),
-            mix(top.g(), under.g()),
-            mix(top.b(), under.b()),
-        )
+    #[test]
+    fn the_player_without_glass_is_readable() {
+        for palette in [Palette::DARK, Palette::LIGHT] {
+            // The playing track's text sits on the player itself.
+            let ground = palette.pill;
+            assert!(contrast(palette.text, ground) >= 7.0, "{palette:?}");
+            assert!(contrast(palette.weak_text, ground) >= 4.5, "{palette:?}");
+            assert!(contrast(palette.warning, ground) >= 4.5, "{palette:?}");
+            // The mode switches (shuffle, repeat, queue) are accent glyphs on it.
+            assert!(contrast(palette.accent_text, ground) >= 3.0, "{palette:?}");
+            // The position line on the player: the part not yet played shows, the part played
+            // stands out; the square of a missing cover shows too.
+            let rail = fill_over(palette.text.gamma_multiply(0.14), ground);
+            let played = fill_over(palette.text.gamma_multiply(0.62), ground);
+            assert!(contrast(rail, ground) >= 1.25, "{palette:?}");
+            assert!(contrast(played, ground) >= 3.0, "{palette:?}");
+            assert!(contrast(palette.raised2, ground) >= 1.05, "{palette:?}");
+        }
     }
 
     #[test]
-    fn the_floating_player_is_readable_over_anything() {
+    fn buttons_are_readable() {
         for palette in [Palette::DARK, Palette::LIGHT] {
-            // Whatever scrolls under the player (black, white, a cover) shows through a little.
-            let pills = [Color32::BLACK, Color32::WHITE]
-                .map(|under| over(palette.pill, PILL_OPACITY, under));
-            // The playing track's text sits on the player itself.
-            for ground in pills {
-                assert!(
-                    contrast(palette.text, ground) >= 7.0,
-                    "{palette:?} {ground:?}"
-                );
-                assert!(
-                    contrast(palette.weak_text, ground) >= 4.5,
-                    "{palette:?} {ground:?}"
-                );
-                assert!(
-                    contrast(palette.warning, ground) >= 4.5,
-                    "{palette:?} {ground:?}"
-                );
-            }
-            // The mode switches (shuffle, repeat, queue) are accent glyphs on the pill.
-            for ground in pills {
-                assert!(
-                    contrast(palette.accent_text, ground) >= 3.0,
-                    "{palette:?} {ground:?}"
-                );
-            }
-            // The position line on the player: the part not yet played shows, the part played
-            // stands out; the square of a missing cover shows too.
-            for ground in pills {
-                let rail = fill_over(palette.text.gamma_multiply(0.14), ground);
-                let played = fill_over(palette.text.gamma_multiply(0.62), ground);
-                assert!(contrast(rail, ground) >= 1.25, "{palette:?} {ground:?}");
-                assert!(contrast(played, ground) >= 3.0, "{palette:?} {ground:?}");
-                assert!(
-                    contrast(palette.raised2, ground) >= 1.05,
-                    "{palette:?} {ground:?}"
-                );
+            for ground in [palette.background, palette.surface, palette.raised] {
+                let button = fill_over(palette.control, ground);
+                assert!(contrast(palette.text, button) >= 7.0, "{palette:?}");
+                assert!(contrast(palette.accent_text, button) >= 4.5, "{palette:?}");
+                assert!(contrast(palette.weak_text, button) >= 4.5, "{palette:?}");
             }
         }
     }

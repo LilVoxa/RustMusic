@@ -34,11 +34,19 @@ name = "update"
 path = "tests/update.rs"
 required-features = ["update-test-hooks"]
 
+# Opens the real window on a generated library, to read its memory, processor and graphics use.
+[[example]]
+name = "measure"
+path = "examples/measure.rs"
+required-features = ["measure-hooks"]
+
 [features]
 # Test hooks of the updater: the variables RUSTMUSIC_UPDATE_API, RUSTMUSIC_UPDATE_PRETEND_VERSION
 # and RUSTMUSIC_UPDATE_TOKEN are read only with this feature. Never enabled in the published
 # programs.
 update-test-hooks = []
+# Times the graphics card for `examples/measure.rs`. Never enabled in the published programs.
+measure-hooks = []
 
 [dependencies]
 rustmusic-core.workspace = true
@@ -50,6 +58,8 @@ eframe = { workspace = true, features = ["persistence"] }
 env_logger.workspace = true
 flacora.workspace = true
 image = { workspace = true, features = ["bmp", "gif", "jpeg", "png", "webp"] }
+# The glass of the bars, panels and popups (`src/glass.rs`).
+liquid-rust.workspace = true
 log.workspace = true
 lofty.workspace = true
 notify.workspace = true
@@ -76,6 +86,11 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Pipes",
     "Win32_System_Registry",
     "Win32_UI_Shell",
+    # The window's own title bar (`src/window_frame.rs`): rounded corners, Snap Layouts.
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 # The media controls on Linux and the BSDs use MPRIS over D-Bus (pure Rust, no libdbus).

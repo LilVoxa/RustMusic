@@ -479,7 +479,7 @@ async fn a_newer_release_replaces_the_program() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_same_or_an_older_release_is_up_to_date() {
     let installed = Installed::new();
-    for (tag, pretend) in [(RUNNING, None), ("5.0.0", None), ("9.9.9", Some("9.9.9"))] {
+    for (tag, pretend) in [(RUNNING, None), ("0.9.0", None), ("9.9.9", Some("9.9.9"))] {
         let server = MockServer::start().await;
         FakeRelease::with_new_program(tag).serve(&server).await;
         let (status, output) = installed.update(&server.uri(), pretend).await;

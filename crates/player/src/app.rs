@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use eframe::egui::{self, Key, Modifiers, PointerButton, Popup, TextureHandle};
+use eframe::egui::{self, Id, Key, Modifiers, PointerButton, Popup, TextureHandle};
 use rustmusic_core::grouping::SearchResult;
 use rustmusic_core::library::{TAG_CACHE_CAPACITY, TagCache};
 use rustmusic_core::models::{Album, Artist, Track};
@@ -19,21 +19,44 @@ use crate::discord::covers::{self as discord_covers, CoverAddresses, Known};
 use crate::discord::hold::Hold;
 use crate::discord::{Activity, LOGO_URL, Presence, PresenceStatus};
 use crate::folder_picker::{FolderPicker, PickerOutcome};
+use crate::glass;
+use crate::history::{self, Heard, Listening, PlayHistory};
 use crate::loader::{LoadedLibrary, Loader, LoaderEvent};
 use crate::media::{self, MediaCommand, NowPlaying, SystemMediaControls};
+use crate::pages::track_cover_key;
 use crate::playback::{AudioOutput, Playback};
 use crate::queue::Rng;
 use crate::session::{SaveSchedule, SavedQueue};
 use crate::settings::{AppPaths, Settings, Theme};
+use crate::sidebar::SearchFieldGeometry;
+use crate::tabs::{MAX_TABS, Tabs, View};
 use crate::theme;
+use crate::titlebar::{self, Action, TabLabel, TitleBar};
 use crate::update::state::{RestartSlot, UpdateEvent, UpdateStatus, Updates};
 use crate::views::{self, TrackSort};
 use crate::watcher::{FolderWatcher, ScanTiming, WatchProblem};
+use crate::widgets::{self, Icon};
 
 /// How long a notice stays on screen, in seconds.
 const NOTICE_SECONDS: f64 = 6.0;
-/// How often the window redraws while music plays (for the position).
-const PLAYING_REPAINT: Duration = Duration::from_millis(250);
+/// How often the window redraws while music plays: with the pointer on the seek line, where the
+/// time shows, and otherwise (the line then moves by a point or two at a time).
+const SEEKING_REPAINT: Duration = Duration::from_millis(250);
+const PLAYING_REPAINT: Duration = Duration::from_secs(1);
+/// How long the window has been hidden when the memory only drawing needs is given back.
+const RESTS_AFTER: Duration = Duration::from_secs(10);
+/// Frames drawn one after another when the window opens, where the graphics driver needs it (see
+/// [`PlayerApp::settle_driver`]). Between 90 and 150 were enough when measured.
+const SETTLING_FRAMES: u32 = 200;
+/// The widest texture for text. egui makes it as wide as the graphics card allows, which takes
+/// four times the memory and is never filled.
+const TEXT_TEXTURE_SIDE: usize = 2048;
+/// How long the light behind the page takes to change with the music, in seconds.
+const TINT_SECONDS: f32 = 0.6;
+/// How long the queue takes to slide in or out, in seconds.
+const QUEUE_SECONDS: f32 = 0.24;
+/// Albums played lately that the home page shows.
+const PLAYED_ALBUMS: usize = 12;
 
 /// The icon of the program, shown on the welcome screen and as the window icon.
 pub const ICON_PNG: &[u8] = include_bytes!("../../../assets/icon.png");
@@ -115,6 +138,8 @@ pub enum ListId {
     AllTracks,
     /// Every track, the most recently added first (the home page shows the start of it).
     RecentTracks,
+    /// The tracks played most often.
+    MostPlayed,
     Album(String),
     /// Every track of an artist: their albums, then their tracks without an album.
     Artist(String),
@@ -129,6 +154,8 @@ pub struct LibraryView {
     pub loaded: LoadedLibrary,
     albums: HashMap<String, usize>,
     artists: HashMap<String, usize>,
+    /// Artist indexes by name key, so a row finds its artist without a scan.
+    artist_names: HashMap<String, usize>,
     /// The album of each track that has one, by track path.
     track_albums: HashMap<String, usize>,
     /// Album indexes, the album with the newest file first.
@@ -164,6 +191,13 @@ impl LibraryView {
             .enumerate()
             .map(|(index, artist)| (artist.id.clone(), index))
             .collect();
+        let mut artist_names = HashMap::new();
+        for (index, artist) in library.artists.iter().enumerate() {
+            // The first artist with a name wins, as a scan in order would find.
+            artist_names
+                .entry(rustmusic_core::grouping::artist_key(&artist.name))
+                .or_insert(index);
+        }
         let track_albums = library
             .albums
             .iter()
@@ -177,7 +211,7 @@ impl LibraryView {
             .collect();
 
         // When a file was added: its modification time; unknown times count as the oldest.
-        let added = |track: &Track| {
+        let added = |track: &Arc<Track>| {
             loaded
                 .modified
                 .get(&track.path)
@@ -227,6 +261,7 @@ impl LibraryView {
         Self {
             albums,
             artists,
+            artist_names,
             track_albums,
             recent_albums,
             recent_tracks,
@@ -237,14 +272,14 @@ impl LibraryView {
     }
 
     /// The albums, the one with the most recently added file first.
-    pub fn recent_albums(&self) -> impl Iterator<Item = &Album> {
+    pub fn recent_albums(&self) -> impl Iterator<Item = &Arc<Album>> {
         self.recent_albums
             .iter()
             .filter_map(|&index| self.loaded.library.albums.get(index))
     }
 
     /// The tracks, the most recently added first.
-    pub fn recent_tracks(&self) -> impl Iterator<Item = &Track> {
+    pub fn recent_tracks(&self) -> impl Iterator<Item = &Arc<Track>> {
         self.recent_tracks
             .iter()
             .filter_map(|&index| self.loaded.library.tracks.get(index))
@@ -252,7 +287,7 @@ impl LibraryView {
 
     /// The artists that have an album, the one with the most recently added album first,
     /// each with that album.
-    pub fn recent_artists(&self) -> impl Iterator<Item = (&Artist, &Album)> {
+    pub fn recent_artists(&self) -> impl Iterator<Item = (&Artist, &Arc<Album>)> {
         self.recent_artists.iter().filter_map(|&(artist, album)| {
             Some((
                 self.loaded.library.artists.get(artist)?,
@@ -262,7 +297,7 @@ impl LibraryView {
     }
 
     /// The album whose cover stands for an artist, if they have one.
-    pub fn artist_picture(&self, artist_id: &str) -> Option<&Album> {
+    pub fn artist_picture(&self, artist_id: &str) -> Option<&Arc<Album>> {
         self.loaded
             .library
             .albums
@@ -270,14 +305,14 @@ impl LibraryView {
     }
 
     /// The album a track belongs to, if any.
-    pub fn album_of(&self, track: &Track) -> Option<&Album> {
+    pub fn album_of(&self, track: &Track) -> Option<&Arc<Album>> {
         self.loaded
             .library
             .albums
             .get(*self.track_albums.get(&track.path)?)
     }
 
-    pub fn album(&self, id: &str) -> Option<&Album> {
+    pub fn album(&self, id: &str) -> Option<&Arc<Album>> {
         self.loaded.library.albums.get(*self.albums.get(id)?)
     }
 
@@ -287,16 +322,55 @@ impl LibraryView {
 
     /// The artist entry with this name (compared without case), if any.
     pub fn artist_named(&self, name: &str) -> Option<&Artist> {
-        let key = rustmusic_core::grouping::artist_key(name);
-        self.loaded
-            .library
-            .artists
-            .iter()
-            .find(|artist| rustmusic_core::grouping::artist_key(&artist.name) == key)
+        let index = self
+            .artist_names
+            .get(&rustmusic_core::grouping::artist_key(name))?;
+        self.loaded.library.artists.get(*index)
     }
 
-    pub fn tracks(&self) -> &[Track] {
+    pub fn tracks(&self) -> &[Arc<Track>] {
         &self.loaded.library.tracks
+    }
+}
+
+/// What was played lately and most often, as places in the library.
+#[derive(Debug, Default)]
+pub(crate) struct Played {
+    /// The albums played last, the latest first.
+    pub albums: Vec<usize>,
+    /// The tracks played most often.
+    pub tracks: Vec<usize>,
+}
+
+impl Played {
+    fn of(plays: &PlayHistory, library: &LibraryView) -> Self {
+        if plays.is_empty() {
+            return Self::default();
+        }
+        let mut albums = Vec::new();
+        for path in plays.recent() {
+            if let Some(&album) = library.track_albums.get(path)
+                && !albums.contains(&album)
+            {
+                albums.push(album);
+                if albums.len() == PLAYED_ALBUMS {
+                    break;
+                }
+            }
+        }
+        let places: HashMap<&str, usize> = library
+            .tracks()
+            .iter()
+            .enumerate()
+            .map(|(index, track)| (track.path.as_str(), index))
+            .collect();
+        let tracks = plays
+            .most_played()
+            .into_iter()
+            .filter_map(|path| places.get(path).copied())
+            .take(crate::home::MOST_TRACKS)
+            .collect();
+        Self { albums, tracks }
     }
 }
 
@@ -328,8 +402,24 @@ pub struct PlayerApp {
     pub(crate) library: Option<Arc<LibraryView>>,
     pub(crate) welcome_message: Option<String>,
     pub(crate) page: Page,
+    /// The pages the back button returns to, the latest last.
     pub(crate) history: Vec<Page>,
     pub(crate) search: String,
+    /// The tabs; `page`, `history` and `search` are those of the one on screen.
+    pub(crate) tabs: Tabs,
+    /// How often each track was played.
+    pub(crate) plays: PlayHistory,
+    listening: Listening,
+    /// What the home page shows of `plays`, and the revision it was made from.
+    played: Option<(u64, Arc<Played>)>,
+    /// The colour of the light behind the page.
+    tint: egui::Color32,
+    /// Since when the window has been hidden, and whether the memory for drawing was given
+    /// back since.
+    hidden_since: Option<Instant>,
+    resting: bool,
+    /// Frames still to be drawn for the graphics driver to settle.
+    settling: u32,
     pub(crate) search_cache: Option<(String, Arc<SearchResult>)>,
     pub(crate) flacora: crate::flacora::FlacoraState,
     pub(crate) track_sort: TrackSort,
@@ -376,8 +466,8 @@ pub struct PlayerApp {
     pub(crate) page_area: Option<egui::Rect>,
     pub(crate) page_margin: f32,
     pub(crate) page_scroll_rect: Option<egui::Rect>,
-    /// Where the search field and its parts were drawn in the last frame, on the search page.
-    pub(crate) search_field_geometry: Option<crate::pages::SearchFieldGeometry>,
+    /// Where the search field and its parts were drawn in the last frame.
+    pub(crate) search_field_geometry: Option<SearchFieldGeometry>,
     /// Where the album page's cover or the artist page's picture was in the last frame.
     pub(crate) detail_picture: Option<egui::Rect>,
     /// Whether the player's seek line was under the pointer (or dragged) in the last frame,
@@ -412,6 +502,7 @@ impl PlayerApp {
             settings.music_folder = Some(folder);
         }
         theme::apply(ctx, settings.theme);
+        glass::set_enabled(ctx, !settings.reduce_transparency);
 
         let repaint_ctx = ctx.clone();
         let repaint: Repaint = Arc::new(move || repaint_ctx.request_repaint());
@@ -466,6 +557,16 @@ impl PlayerApp {
             options.bundled_extensions,
             settings.music_folder.clone(),
         );
+        // The play counts, next to the settings.
+        let plays = PlayHistory::load(
+            options
+                .paths
+                .settings_file
+                .as_deref()
+                .and_then(std::path::Path::parent)
+                .map(|folder| folder.join(history::FILE)),
+        );
+        let tint = theme::Palette::of(settings.theme).glow;
         let mut app = Self {
             ctx: ctx.clone(),
             paths: options.paths,
@@ -485,6 +586,14 @@ impl PlayerApp {
             page: Page::Home,
             history: Vec::new(),
             search: String::new(),
+            tabs: Tabs::default(),
+            plays,
+            listening: Listening::new(),
+            played: None,
+            tint,
+            hidden_since: None,
+            resting: false,
+            settling: 0,
             search_cache: None,
             flacora,
             track_sort: TrackSort::default(),
@@ -539,6 +648,11 @@ impl PlayerApp {
     }
 
     // ----- Accessors, mostly for tests -----
+
+    /// The interface this application draws into.
+    pub fn context(&self) -> &egui::Context {
+        &self.ctx
+    }
 
     pub fn settings(&self) -> &Settings {
         &self.settings
@@ -615,15 +729,10 @@ impl PlayerApp {
         text.clone_into(&mut self.search);
     }
 
-    /// Opens the search page with its field focused: from the sidebar (`from_sidebar`, which
-    /// forgets the history like the other entries of the sidebar) or from the keyboard (which
-    /// keeps it, so that Escape goes back).
-    pub fn open_search(&mut self, from_sidebar: bool) {
-        if from_sidebar {
-            self.open_root(Page::Search);
-        } else {
-            self.open(Page::Search);
-        }
+    /// Opens the search page with the search field focused. The page shown stays in the
+    /// history, so that Escape goes back to it.
+    pub fn open_search(&mut self) {
+        self.open(Page::Search);
         self.focus_search = true;
     }
 
@@ -655,6 +764,16 @@ impl PlayerApp {
     /// new program).
     pub fn restart_requested(&self) -> bool {
         self.updates.restart_requested()
+    }
+
+    /// Draws a few seconds of frames as the window opens.
+    ///
+    /// AMD's driver for Windows keeps a thread of its own spinning, which takes a whole core of
+    /// the processor, until a new window has shown a hundred or so. A window that draws only when
+    /// something changes, as this one does, would take minutes to get there. Afterwards the
+    /// thread stays asleep, also when the window changes its size or was minimised.
+    pub fn settle_driver(&mut self) {
+        self.settling = SETTLING_FRAMES;
     }
 
     /// Where [`crate::run`] finds the restart asked for, once the window has closed.
@@ -723,9 +842,8 @@ impl PlayerApp {
         self.licences_rect.zip(self.window_rect)
     }
 
-    /// Where the search field, its magnifier and its text were drawn in the last frame, on the
-    /// search page.
-    pub fn search_field_geometry(&self) -> Option<crate::pages::SearchFieldGeometry> {
+    /// Where the search field, its magnifier and its text were drawn in the last frame.
+    pub fn search_field_geometry(&self) -> Option<SearchFieldGeometry> {
         self.search_field_geometry
     }
 
@@ -748,8 +866,12 @@ impl PlayerApp {
         }
     }
 
-    /// Opens one of the main pages (from the sidebar), forgetting the history.
+    /// Opens one of the main pages (from the sidebar), forgetting the history and what was
+    /// searched for.
     pub fn open_root(&mut self, page: Page) {
+        if page != Page::Search {
+            self.search.clear();
+        }
         self.page = page;
         self.history.clear();
         self.selection = None;
@@ -757,9 +879,53 @@ impl PlayerApp {
 
     pub fn back(&mut self) {
         if let Some(page) = self.history.pop() {
+            // Nothing leads back to the search: its text goes with it.
+            if self.page == Page::Search && !self.history.contains(&Page::Search) {
+                self.search.clear();
+            }
             self.page = page;
             self.selection = None;
         }
+    }
+
+    // ----- Tabs -----
+
+    pub fn tabs(&self) -> &Tabs {
+        &self.tabs
+    }
+
+    /// Changes the tabs, and shows what the one on screen shows afterwards.
+    fn with_tabs<R>(&mut self, change: impl FnOnce(&mut Tabs, &mut View) -> R) -> R {
+        let mut shown = View {
+            page: self.page.clone(),
+            history: std::mem::take(&mut self.history),
+            search: std::mem::take(&mut self.search),
+        };
+        let before = self.tabs.active_id();
+        let result = change(&mut self.tabs, &mut shown);
+        self.page = shown.page;
+        self.history = shown.history;
+        self.search = shown.search;
+        if self.tabs.active_id() != before {
+            self.selection = None;
+        }
+        result
+    }
+
+    /// Opens `page` in a new tab, and brings it on screen when `show`.
+    pub fn open_tab(&mut self, page: Page, show: bool) {
+        if !self.with_tabs(|tabs, shown| tabs.open(page, show, shown)) {
+            self.notify(format!("No more than {MAX_TABS} tabs can be open."));
+        }
+    }
+
+    pub fn select_tab(&mut self, index: usize) {
+        self.with_tabs(|tabs, shown| tabs.select(index, shown));
+    }
+
+    /// Closes a tab; the last one stays.
+    pub fn close_tab(&mut self, index: usize) {
+        self.with_tabs(|tabs, shown| tabs.close(index, shown));
     }
 
     pub fn notify(&mut self, text: impl Into<String>) {
@@ -784,6 +950,15 @@ impl PlayerApp {
         if self.settings.theme != theme {
             self.settings.theme = theme;
             theme::apply(&self.ctx, theme);
+            self.save_settings();
+        }
+    }
+
+    /// Solid panes instead of glass, or glass again.
+    pub fn set_reduce_transparency(&mut self, solid: bool) {
+        if self.settings.reduce_transparency != solid {
+            self.settings.reduce_transparency = solid;
+            glass::set_enabled(&self.ctx, !solid);
             self.save_settings();
         }
     }
@@ -904,8 +1079,10 @@ impl PlayerApp {
         self.library = None;
         self.search_cache = None;
         self.sorted = None;
+        self.played = None;
         self.welcome_message = None;
         self.tags = Arc::new(TagCache::new(TAG_CACHE_CAPACITY));
+        self.tabs = Tabs::default();
         self.open_root(Page::Home);
         if let Some(loader) = self.loader.take() {
             loader.cancel();
@@ -976,27 +1153,13 @@ impl PlayerApp {
             return;
         }
         let view = Arc::new(LibraryView::new(loaded));
-        // A page about an album or artist that is gone goes back to its list.
-        let replacement = match &self.page {
-            Page::Album(id) if view.album(id).is_none() => Some(Page::Albums),
-            Page::Artist(id) if view.artist(id).is_none() => Some(Page::Artists),
-            _ => None,
-        };
-        self.history.retain(|page| match page {
-            Page::Album(id) => view.album(id).is_some(),
-            Page::Artist(id) => view.artist(id).is_some(),
-            _ => true,
-        });
-        if let Some(page) = replacement {
-            if self.history.last() == Some(&page) {
-                self.history.pop();
-            }
-            self.page = page;
-        }
-        self.history.dedup();
+        keep_known(&view, &mut self.page, &mut self.history);
+        self.tabs
+            .for_each_parked(|tab| keep_known(&view, &mut tab.page, &mut tab.history));
         self.library = Some(view);
         self.search_cache = None;
         self.sorted = None;
+        self.played = None;
         self.selection = None;
     }
 
@@ -1013,12 +1176,13 @@ impl PlayerApp {
         if !self.playback.queue().is_empty() {
             return;
         }
-        let tracks: HashMap<&str, &Track> = library
+        let tracks: HashMap<&str, &Arc<Track>> = library
             .tracks()
             .iter()
             .map(|track| (track.path.as_str(), track))
             .collect();
-        if let Some(restored) = saved.resolve(|path| tracks.get(path).map(|track| (*track).clone()))
+        if let Some(restored) =
+            saved.resolve(|path| tracks.get(path).map(|track| Arc::clone(track)))
         {
             self.playback.restore(
                 restored.tracks,
@@ -1078,6 +1242,7 @@ impl PlayerApp {
                     self.loader = None;
                     self.watcher = None;
                     self.scan_again = false;
+                    self.tabs = Tabs::default();
                     self.open_root(Page::Home);
                     self.welcome_message = Some(format!("{message} Choose it again."));
                     return;
@@ -1103,6 +1268,19 @@ impl PlayerApp {
         Some(result)
     }
 
+    /// What the home page shows of the play counts, computed once per play and library.
+    pub(crate) fn played(&mut self, library: &LibraryView) -> Arc<Played> {
+        let revision = self.plays.revision();
+        if let Some((made_from, played)) = &self.played
+            && *made_from == revision
+        {
+            return Arc::clone(played);
+        }
+        let played = Arc::new(Played::of(&self.plays, library));
+        self.played = Some((revision, Arc::clone(&played)));
+        played
+    }
+
     /// The tracks table order, computed once per sort and library.
     pub(crate) fn sorted_tracks(&mut self) -> Arc<Vec<usize>> {
         if let Some((sort, order)) = &self.sorted
@@ -1121,7 +1299,7 @@ impl PlayerApp {
     }
 
     /// The tracks of a list, in the order shown.
-    pub(crate) fn list_tracks(&mut self, list: &ListId) -> Vec<Track> {
+    pub(crate) fn list_tracks(&mut self, list: &ListId) -> Vec<Arc<Track>> {
         let Some(library) = self.library.clone() else {
             return Vec::new();
         };
@@ -1132,6 +1310,12 @@ impl PlayerApp {
                 .filter_map(|&index| library.tracks().get(index).cloned())
                 .collect(),
             ListId::RecentTracks => library.recent_tracks().cloned().collect(),
+            ListId::MostPlayed => self
+                .played(&library)
+                .tracks
+                .iter()
+                .filter_map(|&index| library.tracks().get(index).cloned())
+                .collect(),
             ListId::Album(id) => library
                 .album(id)
                 .map(|album| album.tracks.clone())
@@ -1183,7 +1367,7 @@ impl PlayerApp {
     }
 
     /// Queues `track` to play after the current one (or plays it when nothing is queued).
-    pub fn play_next(&mut self, track: Track) {
+    pub fn play_next(&mut self, track: Arc<Track>) {
         let title = track.title.clone();
         let queued = !self.playback.queue().is_empty();
         self.playback.play_next(track);
@@ -1193,7 +1377,7 @@ impl PlayerApp {
     }
 
     /// Queues `track` after everything else (or plays it when nothing is queued).
-    pub fn add_to_queue(&mut self, track: Track) {
+    pub fn add_to_queue(&mut self, track: Arc<Track>) {
         let title = track.title.clone();
         let queued = !self.playback.queue().is_empty();
         self.playback.add_to_queue(track);
@@ -1254,6 +1438,7 @@ impl PlayerApp {
             }
         }
         self.playback.tick();
+        self.count_play();
         let dropped: Vec<PathBuf> = ctx.input(|input| {
             let in_flacora = matches!(self.page, Page::Flacora);
             input
@@ -1285,17 +1470,59 @@ impl PlayerApp {
             ctx.request_repaint_after(wait);
         }
         if self.playback.is_playing() {
-            ctx.request_repaint_after(PLAYING_REPAINT);
+            ctx.request_repaint_after(if self.seek_line_active {
+                SEEKING_REPAINT
+            } else {
+                PLAYING_REPAINT
+            });
         }
         self.publish_and_save();
+    }
+
+    /// Counts the playing track as played once it has been heard for long enough.
+    fn count_play(&mut self) {
+        let heard = self.playback.current().map(|track| Heard {
+            path: &track.path,
+            slot: self.playback.queue().position(),
+            position: self.playback.position(),
+            length: self.playback.duration(),
+            playing: self.playback.is_playing(),
+        });
+        let path = heard.map(|heard| heard.path.to_owned());
+        if self.listening.tick(heard, Instant::now())
+            && let Some(path) = path
+        {
+            self.plays.record(&path, unix_seconds());
+            self.plays.save();
+        }
+    }
+
+    /// Gives back the memory that only drawing needs once the window has been `hidden` for a
+    /// while; the next frame drawn makes it again.
+    fn rest_while_hidden(&mut self, ctx: &egui::Context, hidden: bool, now: Instant) {
+        if !hidden {
+            self.hidden_since = None;
+            self.resting = false;
+            return;
+        }
+        let since = *self.hidden_since.get_or_insert(now);
+        if self.resting {
+            return;
+        }
+        let left = RESTS_AFTER.saturating_sub(now.saturating_duration_since(since));
+        if left.is_zero() {
+            self.resting = true;
+            self.covers.release();
+            glass::release(ctx);
+        } else {
+            ctx.request_repaint_after(left);
+        }
     }
 
     /// Tells Discord what plays, when it changed (a new track, a pause, a seek, the cover's
     /// address arriving): the Discord thread paces and sends it.
     fn update_discord(&mut self, ctx: &egui::Context) {
-        let now = std::time::SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |since| since.as_secs());
+        let now = unix_seconds();
         for (key, answer) in self.covers.take_addresses() {
             self.discord_covers
                 .record(&key, answer, now, Instant::now());
@@ -1411,7 +1638,7 @@ impl PlayerApp {
             track: track.id.clone(),
             cover_key,
             activity: Activity {
-                title: track.title,
+                title: track.title.clone(),
                 artist,
                 start: Some(start),
                 end,
@@ -1453,6 +1680,27 @@ impl PlayerApp {
         // An open menu keeps Escape (to close it) and Enter for itself; the mouse's back button
         // does nothing while one is open either.
         let menu_open = Popup::is_any_open(ctx);
+        let tab_keys = Modifiers::CTRL | Modifiers::SHIFT;
+        let (new_tab, close_tab, previous_tab, next_tab) = ctx.input_mut(|input| {
+            (
+                input.consume_key(Modifiers::COMMAND, Key::T),
+                input.consume_key(Modifiers::COMMAND, Key::W),
+                input.consume_key(tab_keys, Key::Tab),
+                input.consume_key(Modifiers::CTRL, Key::Tab),
+            )
+        });
+        if new_tab {
+            self.open_tab(Page::Home, true);
+        }
+        if close_tab {
+            self.close_tab(self.tabs.active());
+        }
+        if previous_tab {
+            self.select_tab(self.tabs.neighbour(-1));
+        }
+        if next_tab {
+            self.select_tab(self.tabs.neighbour(1));
+        }
         let (space, find, enter, escape, mouse_back) = ctx.input_mut(|input| {
             (
                 !typing && input.consume_key(Modifiers::NONE, Key::Space),
@@ -1469,7 +1717,7 @@ impl PlayerApp {
             self.playback.toggle();
         }
         if find && self.library.is_some() {
-            self.open_search(false);
+            self.open_search();
         }
         if escape || mouse_back {
             self.back();
@@ -1504,6 +1752,10 @@ impl PlayerApp {
         let ctx = ui.ctx().clone();
         let window = ui.max_rect();
         self.window_rect = Some(window);
+        if self.settling > 0 {
+            self.settling -= 1;
+            ctx.request_repaint();
+        }
         self.before_frame(&ctx);
 
         self.sidebar_rect = None;
@@ -1514,17 +1766,31 @@ impl PlayerApp {
         self.detail_picture = None;
         let in_flacora = matches!(self.page, Page::Flacora);
         self.flacora.set_visible(in_flacora);
+        let palette = theme::Palette::of(self.settings.theme);
+        let tint = self.backdrop_tint(&ctx, &palette);
+        widgets::paint_backdrop(ui.painter(), window, tint, &palette);
         if self.library.is_none() && self.loader.is_none() && !in_flacora {
             self.welcome(ui);
+            self.title_bar(&ctx, window, None, egui::Order::Middle);
         } else {
-            self.sidebar(ui);
-            if self.show_queue {
-                self.queue_panel(ui);
+            self.sidebar(ui, tint);
+            let queue = ctx.animate_bool_with_time_and_easing(
+                Id::unique("queue-shown"),
+                self.show_queue,
+                QUEUE_SECONDS,
+                egui::emath::easing::cubic_out,
+            );
+            if queue > 0.0 {
+                self.queue_panel(ui, tint, queue);
             } else {
                 self.queue_drag = None;
             }
             let area = self.main_area(ui);
             self.player_pill(&ctx, area);
+            self.title_bar(&ctx, window, Some((area, tint)), egui::Order::Middle);
+        }
+        if self.dialog_open() {
+            self.title_bar(&ctx, window, None, egui::Order::Tooltip);
         }
 
         if let Some(picker) = &mut self.picker {
@@ -1540,7 +1806,146 @@ impl PlayerApp {
         self.skipped_window(&ctx);
         self.licences_window(&ctx, window);
         self.notices_overlay(&ctx);
+        if !cfg!(target_os = "macos") {
+            // Over everything else, so that an edge can always be taken hold of.
+            let layer = egui::LayerId::new(egui::Order::Foreground, Id::unique("window-edges"));
+            let builder = egui::UiBuilder::new().layer_id(layer).max_rect(window);
+            let mut edges = egui::Ui::new(ctx.clone(), Id::unique("window-edges"), builder);
+            titlebar::resize_edges(&mut edges, window);
+        }
         self.after_frame();
+    }
+
+    /// The colour of the light behind the page: that of the album shown, or else of the music
+    /// playing.
+    fn backdrop_tint(&mut self, ctx: &egui::Context, palette: &theme::Palette) -> egui::Color32 {
+        let shown = match &self.page {
+            Page::Album(id) => self.covers.colour(id),
+            _ => None,
+        };
+        let playing = || {
+            let track = self.playback.current()?;
+            let album = self.library.as_deref().and_then(|l| l.album_of(track));
+            match album {
+                Some(album) => self.covers.colour(&album.id),
+                None => self.covers.colour(&track_cover_key(track)),
+            }
+        };
+        match shown.or_else(playing) {
+            Some(colour) => self.tint = colour,
+            // A cover on its way keeps the light as it is.
+            None if self.covers.pending() == 0 => self.tint = palette.glow,
+            None => {}
+        }
+        let [r, g, b, _] = self.tint.to_array();
+        let ease = |name: &str, channel: u8| {
+            let id = Id::unique(("backdrop", name));
+            ctx.animate_value_with_time(id, f32::from(channel), TINT_SECONDS) as u8
+        };
+        egui::Color32::from_rgb(ease("r", r), ease("g", g), ease("b", b))
+    }
+
+    /// Whether a dialog is open, which keeps everything under it from being clicked.
+    fn dialog_open(&self) -> bool {
+        self.picker.is_some() || self.show_licences || self.show_skipped
+    }
+
+    /// The bar at the top of the window, over the page that scrolls under it. `page` is where
+    /// the page is and the light behind it; without one (the welcome screen, and over a dialog,
+    /// so that the window can still be moved and closed), only the buttons of the window are
+    /// there.
+    fn title_bar(
+        &mut self,
+        ctx: &egui::Context,
+        window: egui::Rect,
+        page: Option<(egui::Rect, egui::Color32)>,
+        order: egui::Order,
+    ) {
+        let labels: Vec<(String, Icon)> = if page.is_some() {
+            self.tabs
+                .pages(&self.page)
+                .map(|page| self.tab_label(page))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let tabs: Vec<TabLabel<'_>> = labels
+            .iter()
+            .map(|(title, icon)| TabLabel { title, icon: *icon })
+            .collect();
+        let maximised = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
+        let bar = TitleBar {
+            tabs: &tabs,
+            active: self.tabs.active(),
+            can_go_back: !self.history.is_empty(),
+            can_add_tab: self.tabs.can_open(),
+            maximised,
+            window_buttons: !cfg!(target_os = "macos")
+                && (order != egui::Order::Middle || !self.dialog_open()),
+        };
+        let left = page.map_or(window.left(), |(area, _)| area.left());
+        let rect = egui::Rect::from_min_max(
+            egui::pos2(left, window.top()),
+            egui::pos2(window.right(), window.top() + titlebar::HEIGHT),
+        );
+        let palette = theme::Palette::of(self.settings.theme);
+        let actions = egui::Area::new(Id::unique(("title-bar", order)))
+            .order(order)
+            .fixed_pos(rect.min)
+            .constrain(false)
+            .show(ctx, |ui| {
+                ui.allocate_exact_size(rect.size(), egui::Sense::hover());
+                if let Some((area, tint)) = page {
+                    let across = area.x_range();
+                    let height = crate::layout::PAGE_TOP;
+                    let painter = ui.painter();
+                    widgets::paint_top_fade(painter, window, across, height, tint, &palette);
+                }
+                titlebar::show(ui, rect, &bar)
+            })
+            .inner;
+        for action in actions {
+            match action {
+                Action::Back => self.back(),
+                Action::Select(index) => self.select_tab(index),
+                Action::Close(index) => self.close_tab(index),
+                Action::NewTab => self.open_tab(Page::Home, true),
+                Action::Minimise => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+                Action::ToggleMaximise => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximised));
+                }
+                Action::CloseWindow => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                Action::DragWindow => ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag),
+            }
+        }
+    }
+
+    /// What a tab showing `page` is called, and its picture.
+    fn tab_label(&self, page: &Page) -> (String, Icon) {
+        let library = self.library.as_deref();
+        let name = match page {
+            Page::Album(id) => library
+                .and_then(|library| library.album(id))
+                .map(|album| album.name.clone()),
+            Page::Artist(id) => library
+                .and_then(|library| library.artist(id))
+                .map(|artist| artist.name.clone()),
+            _ => None,
+        };
+        let icon = match page {
+            Page::Home => Icon::Home,
+            Page::RecentlyAdded => Icon::Recent,
+            Page::Albums | Page::Album(_) => Icon::Albums,
+            Page::Artists | Page::Artist(_) => Icon::Artists,
+            Page::Tracks => Icon::Tracks,
+            Page::Flacora => Icon::Flacora,
+            Page::Settings => Icon::Settings,
+            Page::Search => Icon::Search,
+        };
+        let title = name.unwrap_or_else(|| crate::pages::page_title(page).to_owned());
+        (title, icon)
     }
 
     /// Stops playback and background work (the window is closing).
@@ -1553,6 +1958,7 @@ impl PlayerApp {
         }
         self.watcher = None;
         self.save_settings();
+        self.plays.save();
         // Discord: the activity is cleared and the connection closed (a moment at most).
         if let Some(discord) = &mut self.discord {
             discord.shutdown();
@@ -1564,8 +1970,16 @@ impl eframe::App for PlayerApp {
     /// Called before every [`Self::ui`], and alone while the window is minimised or hidden
     /// (when something asked for a repaint: the end of a track, a media key, a scan, or the
     /// timer while music plays).
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let window = frame.winit_window();
+        let hidden = window.is_some_and(|window| window.is_minimized() == Some(true));
+        self.rest_while_hidden(ctx, hidden, Instant::now());
         self.tick(ctx);
+    }
+
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        let side = input.max_texture_side.unwrap_or(TEXT_TEXTURE_SIDE);
+        input.max_texture_side = Some(side.min(TEXT_TEXTURE_SIDE));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1587,6 +2001,35 @@ impl eframe::App for PlayerApp {
             .background
             .to_normalized_gamma_f32()
     }
+}
+
+/// Seconds since 1970.
+fn unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+/// Sends a `page` about an album or artist that is gone from the library back to its list, and
+/// takes the pages like it out of `history`.
+fn keep_known(library: &LibraryView, page: &mut Page, history: &mut Vec<Page>) {
+    let replacement = match page {
+        Page::Album(id) if library.album(id).is_none() => Some(Page::Albums),
+        Page::Artist(id) if library.artist(id).is_none() => Some(Page::Artists),
+        _ => None,
+    };
+    history.retain(|page| match page {
+        Page::Album(id) => library.album(id).is_some(),
+        Page::Artist(id) => library.artist(id).is_some(),
+        _ => true,
+    });
+    if let Some(list) = replacement {
+        if history.last() == Some(&list) {
+            history.pop();
+        }
+        *page = list;
+    }
+    history.dedup();
 }
 
 /// The icon as a texture, for the welcome screen and the sidebar.

@@ -19,10 +19,12 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT as _, Queryable};
 use rustmusic_player::app::{AppOptions, Page, PlayerApp};
 use rustmusic_player::fixture;
+use rustmusic_player::layout::{PAGE_TOP, SHELL_GAP, SIDEBAR_WIDTH};
 use rustmusic_player::media::{FakeMediaControls, MediaCommand};
 use rustmusic_player::playback::Status;
 use rustmusic_player::settings::{AppPaths, Settings, Theme};
 use rustmusic_player::testing::{FakeLog, FakeOutput};
+use rustmusic_player::titlebar;
 use rustmusic_player::update::state::UpdateEvent;
 use rustmusic_player::update::{CannotInstall, Outcome, Progress, RestartPlan, Version};
 use rustmusic_player::views::TrackColumn;
@@ -184,6 +186,17 @@ fn button<'a>(harness: &'a Harness<'_, PlayerApp>, label: &'a str) -> egui_kitte
     harness.get_by_role_and_label(Role::Button, label)
 }
 
+/// Clicks a button of the page itself, where the sidebar has one with the same name.
+fn press_on_page(harness: &mut Harness<'_, PlayerApp>, label: &str) {
+    let page = harness.state().page_area().unwrap();
+    harness
+        .query_all_by_role_and_label(Role::Button, label)
+        .find(|node| page.contains(node.rect().center()))
+        .unwrap()
+        .click();
+    harness.run_ok();
+}
+
 /// Opens one of the pages of the sidebar.
 fn open_page(harness: &mut Harness<'_, PlayerApp>, label: &str) {
     button(harness, label).click();
@@ -338,10 +351,6 @@ fn playing_a_track_updates_the_player_and_the_queue() {
 
 /// Opens the search page from the sidebar and types `text` in its field.
 fn search_for(harness: &mut Harness<'_, PlayerApp>, text: &str) {
-    if harness.state().page() != &Page::Search {
-        open_page(harness, "Search");
-        harness.step();
-    }
     let field = harness.get_by_role(Role::TextInput);
     field.click();
     harness.run_ok();
@@ -351,12 +360,12 @@ fn search_for(harness: &mut Harness<'_, PlayerApp>, text: &str) {
 }
 
 #[test]
-fn the_search_row_opens_the_search_page_with_its_field_focused() {
+fn a_click_on_the_search_field_opens_the_search_page() {
     let (_fixture, mut harness, _log) = loaded();
-    // No field in the sidebar any more.
-    assert!(harness.query_by_role(Role::TextInput).is_none());
-    open_page(&mut harness, "Search");
-    harness.step();
+    // The field is in the sidebar, whatever the page.
+    assert_eq!(harness.state().page(), &Page::Home);
+    assert!(!harness.get_by_role(Role::TextInput).is_focused());
+    open_search(&mut harness);
     assert_eq!(harness.state().page(), &Page::Search);
     harness.get_by_role_and_label(Role::Label, "Search");
     assert!(harness.get_by_role(Role::TextInput).is_focused());
@@ -413,9 +422,10 @@ fn search_narrows_the_lists() {
     harness.get_by_label("Nothing matches “zzzz”.");
 }
 
-/// Opens the search page and lets its field settle.
+/// Opens the search page with a click on the search field, and lets the field settle.
 fn open_search(harness: &mut Harness<'_, PlayerApp>) {
-    open_page(harness, "Search");
+    harness.get_by_role(Role::TextInput).click();
+    harness.run_ok();
     harness.step();
     harness.run_ok();
 }
@@ -432,10 +442,10 @@ fn type_into_search(harness: &mut Harness<'_, PlayerApp>, text: &str) {
 
 #[test]
 fn the_search_field_starts_at_the_left_and_centres_its_height() {
-    use rustmusic_player::pages::SearchFieldGeometry;
+    use rustmusic_player::sidebar::SearchFieldGeometry;
     let (_fixture, mut harness, _log) = loaded();
     open_search(&mut harness);
-    // The magnifier 16 points from the field's left side, the text 10 points after it, and
+    // The magnifier 12 points from the field's left side, the text 8 points after it, and
     // both in the middle of the field's height. The text's rectangle is the row of its line
     // (as high as one line of its font), not the letters' own box.
     let at_the_left = |geometry: SearchFieldGeometry, case: &str| {
@@ -445,7 +455,7 @@ fn the_search_field_starts_at_the_left_and_centres_its_height() {
             text,
         } = geometry;
         assert!(
-            (magnifier.left() - (field.left() + 16.0)).abs() <= 0.5,
+            (magnifier.left() - (field.left() + 12.0)).abs() <= 0.5,
             "{case}: magnifier {magnifier:?}, field {field:?}"
         );
         assert!(
@@ -460,7 +470,7 @@ fn the_search_field_starts_at_the_left_and_centres_its_height() {
     };
     let text_after_the_magnifier = |geometry: SearchFieldGeometry, case: &str| {
         assert!(
-            (geometry.text.left() - (geometry.magnifier.right() + 10.0)).abs() <= 0.5,
+            (geometry.text.left() - (geometry.magnifier.right() + 8.0)).abs() <= 0.5,
             "{case}: {geometry:?}"
         );
     };
@@ -479,7 +489,7 @@ fn the_search_field_starts_at_the_left_and_centres_its_height() {
     let field = focused.field;
     click_at(
         &mut harness,
-        egui::pos2(field.center().x, field.bottom() + 200.0),
+        egui::pos2(field.center().x, field.bottom() + 400.0),
     );
     harness.run_ok();
     assert!(!harness.get_by_role(Role::TextInput).is_focused());
@@ -500,7 +510,7 @@ fn the_search_field_starts_at_the_left_and_centres_its_height() {
     assert!(short.text.width() < focused.text.width());
     assert_eq!(short.magnifier, focused.magnifier);
     assert!((short.text.left() - focused.text.left()).abs() <= 0.5);
-    type_into_search(&mut harness, "nightfall over the harbour");
+    type_into_search(&mut harness, "nightfall harbour");
     let longer = harness.state().search_field_geometry().unwrap();
     at_the_left(longer, "longer");
     text_after_the_magnifier(longer, "longer");
@@ -527,11 +537,11 @@ fn the_search_field_starts_at_the_left_and_centres_its_height() {
         "the text's end is at the area's right side: {edit:?} {long:?}"
     );
     assert!(
-        (edit.left() - (long.magnifier.right() + 10.0)).abs() <= 0.5,
+        (edit.left() - (long.magnifier.right() + 8.0)).abs() <= 0.5,
         "the text area starts one gap after the magnifier: {edit:?} {long:?}"
     );
     assert!(
-        edit.right() <= long.field.right() - 40.0,
+        edit.right() <= long.field.right() - 34.0,
         "clear of the cross"
     );
 
@@ -553,7 +563,7 @@ fn a_click_anywhere_on_the_search_field_focuses_it_and_a_click_in_the_text_place
         |harness: &Harness<'_, PlayerApp>| harness.get_by_role(Role::TextInput).is_focused();
     assert!(focused(&harness), "the page opens with the field focused");
     let geometry = harness.state().search_field_geometry().unwrap();
-    let away = egui::pos2(geometry.field.center().x, geometry.field.bottom() + 200.0);
+    let away = egui::pos2(geometry.field.center().x, geometry.field.bottom() + 400.0);
     let y = geometry.field.center().y;
     for (place, pos) in [
         ("the magnifier", geometry.magnifier.center()),
@@ -642,7 +652,24 @@ fn ctrl_f_opens_the_search_page_and_focuses_the_field() {
     harness.key_press(Key::Escape);
     harness.run_ok();
     assert_eq!(harness.state().page(), &Page::Albums);
-    assert!(harness.query_by_role(Role::TextInput).is_none());
+    assert!(!harness.get_by_role(Role::TextInput).is_focused());
+}
+
+#[test]
+fn leaving_the_search_empties_its_field_but_opening_a_result_does_not() {
+    let (_fixture, mut harness, _log) = loaded();
+    search_for(&mut harness, "aurora");
+    button(&harness, "Northern Lights").click();
+    harness.run_ok();
+    assert_eq!(harness.state().search_text(), "aurora");
+    press_mouse_back(&mut harness);
+    assert_eq!(harness.state().page(), &Page::Search);
+    press_mouse_back(&mut harness);
+    assert_eq!(harness.state().page(), &Page::Home);
+    assert_eq!(harness.state().search_text(), "");
+    search_for(&mut harness, "aurora");
+    open_page(&mut harness, "Artists");
+    assert_eq!(harness.state().search_text(), "");
 }
 
 #[test]
@@ -689,13 +716,8 @@ fn flacora_opens_all_its_sections_in_the_rustmusic_window() {
         app.flacora().app.loaded
     });
     for section in ["Downloads", "Catalog", "Library", "Extensions", "Settings"] {
-        // The sidebar has a Settings button too; Flacora's tab comes after it.
-        harness
-            .query_all_by_role_and_label(Role::Button, section)
-            .last()
-            .unwrap()
-            .click();
-        harness.run_ok();
+        // The sidebar has a Settings button too.
+        press_on_page(&mut harness, section);
         assert_eq!(harness.state().page(), &Page::Flacora);
         assert_eq!(harness.state().flacora().section().label(), section);
     }
@@ -869,13 +891,8 @@ fn flacora_catalog_results_are_filtered_by_kind_and_albums_download_whole() {
     assert_eq!(rows(&harness, "Night Shift"), 2);
     assert_eq!(rows(&harness, "Nightfall Collective"), 1);
 
-    // Only the albums (the sidebar has an Albums button too: the filter comes after it).
-    harness
-        .query_all_by_role_and_label(Role::Button, "Albums")
-        .last()
-        .unwrap()
-        .click();
-    harness.run_ok();
+    // Only the albums (the sidebar has an Albums button too).
+    press_on_page(&mut harness, "Albums");
     assert_eq!(rows(&harness, "Polar Night"), 0);
     assert_eq!(rows(&harness, "Night Shift"), 1);
     assert_eq!(rows(&harness, "Northern Lights"), 1);
@@ -944,12 +961,7 @@ fn flacora_extensions_show_their_options_and_confirm_removal() {
 #[test]
 fn flacora_settings_choose_the_file_names() {
     let (_fixture, mut harness) = flacora_filled();
-    harness
-        .query_all_by_role_and_label(Role::Button, "Settings")
-        .last()
-        .unwrap()
-        .click();
-    harness.run_ok();
+    press_on_page(&mut harness, "Settings");
     harness
         .get_by_role_and_label(Role::ComboBox, "File Name")
         .click();
@@ -2164,28 +2176,28 @@ fn same(a: f32, b: f32) -> bool {
 }
 
 #[test]
-fn the_sidebar_fills_the_left_side_of_the_window() {
+fn the_sidebar_floats_at_the_left_side_of_the_window() {
     let (_fixture, mut harness, _log) = loaded();
     for size in [egui::vec2(1280.0, 800.0), egui::vec2(900.0, 600.0)] {
         harness.set_size(size);
         harness.run_ok();
         let rect = harness.state().sidebar_rect().unwrap();
-        assert!(same(rect.left(), 0.0), "{size:?}: {rect:?}");
-        assert!(same(rect.top(), 0.0), "{size:?}: {rect:?}");
-        assert!(same(rect.bottom(), size.y), "{size:?}: {rect:?}");
-        // The page loses the same width as when the sidebar floated with a gap around it.
-        assert!(same(rect.width(), 244.0), "{size:?}: {rect:?}");
-        // Its content keeps its distance from the window's edges.
-        let logo = harness.get_by_label("RustMusic").rect();
+        assert!(same(rect.left(), SHELL_GAP), "{size:?}: {rect:?}");
+        assert!(same(rect.top(), SHELL_GAP), "{size:?}: {rect:?}");
         assert!(
-            logo.left() >= 20.0 && logo.top() >= 24.0,
-            "{size:?}: {logo:?}"
+            same(rect.bottom(), size.y - SHELL_GAP),
+            "{size:?}: {rect:?}"
         );
+        assert!(same(rect.right(), SIDEBAR_WIDTH), "{size:?}: {rect:?}");
+        let page = harness.state().page_area().unwrap();
+        assert!(same(page.left(), SIDEBAR_WIDTH), "{size:?}: {page:?}");
+        let name = harness.get_by_label("RustMusic").rect();
+        assert!(rect.shrink(12.0).contains_rect(name), "{size:?}: {name:?}");
     }
 }
 
 #[test]
-fn the_queue_panel_fills_the_right_side_of_the_window() {
+fn the_queue_floats_at_the_right_side_under_the_window_buttons() {
     let (_fixture, mut harness, _log) = loaded();
     button(&harness, "Show the queue").click();
     harness.run_ok();
@@ -2193,16 +2205,22 @@ fn the_queue_panel_fills_the_right_side_of_the_window() {
         harness.set_size(size);
         harness.run_ok();
         let rect = harness.state().queue_rect().unwrap();
-        assert!(same(rect.right(), size.x), "{size:?}: {rect:?}");
-        assert!(same(rect.top(), 0.0), "{size:?}: {rect:?}");
-        assert!(same(rect.bottom(), size.y), "{size:?}: {rect:?}");
-        assert!(same(rect.width(), 328.0), "{size:?}: {rect:?}");
-        // The page lies between the two panels, under neither.
+        assert!(same(rect.right(), size.x - SHELL_GAP), "{size:?}: {rect:?}");
+        assert!(rect.top() >= titlebar::HEIGHT, "{size:?}: {rect:?}");
+        assert!(
+            same(rect.bottom(), size.y - SHELL_GAP),
+            "{size:?}: {rect:?}"
+        );
+        // The page lies between the two panes, under neither.
         let sidebar = harness.state().sidebar_rect().unwrap();
-        assert!(sidebar.right() <= rect.left(), "{sidebar:?} {rect:?}");
+        let page = harness.state().page_area().unwrap();
+        assert!(same(page.left(), sidebar.right()), "{size:?}: {page:?}");
+        assert!(same(page.right(), rect.left()), "{size:?}: {page:?}");
         let title = harness.get_by_label("Playing Next").rect();
-        assert!(title.left() >= rect.left() + 13.5, "{size:?}: {title:?}");
-        assert!(title.top() >= 26.0, "{size:?}: {title:?}");
+        assert!(
+            rect.shrink(13.5).contains_rect(title),
+            "{size:?}: {title:?}"
+        );
     }
     button(&harness, "Hide the queue").click();
     harness.run_ok();
@@ -2243,7 +2261,7 @@ fn the_cursor_is_a_hand_over_what_acts_on_one_click() {
         "section title"
     );
     let sidebar = harness.state().sidebar_rect().unwrap();
-    let background = egui::pos2(sidebar.right() + 600.0, 46.0);
+    let background = egui::pos2(sidebar.right() + 600.0, 80.0);
     assert_eq!(
         cursor_at(&mut harness, background),
         ARROW,
@@ -2350,7 +2368,6 @@ fn the_cursor_is_a_hand_over_what_acts_on_one_click() {
     );
 
     // The search field keeps the text cursor.
-    open_page(&mut harness, "Search");
     let field = harness.get_by_role(Role::TextInput).rect().center();
     assert_eq!(
         cursor_at(&mut harness, field),
@@ -2418,21 +2435,20 @@ fn press_mouse_back(harness: &mut Harness<'_, PlayerApp>) {
     harness.run_ok();
 }
 
-/// Checks that a detail page has nothing above its cover or picture: no back or rescan
-/// button, and the picture as far below the page area's top as it is in from its left side.
+/// Checks that a detail page has only the bar of the window above its cover or picture: no
+/// title and no rescan button, and the picture right under the bar, at the page's margin.
 fn assert_nothing_above_the_picture(harness: &Harness<'_, PlayerApp>, case: &str) {
-    for label in ["Back", "Rescan the music folder"] {
-        assert!(harness.query_by_label(label).is_none(), "{case}: {label}");
-    }
+    let label = "Rescan the music folder";
+    assert!(harness.query_by_label(label).is_none(), "{case}: {label}");
     let area = harness.state().page_area().unwrap();
     let picture = harness.state().detail_picture().unwrap();
     let left = picture.left() - area.left();
     let top = picture.top() - area.top();
-    assert!(same(top, left), "{case}: top {top}, left {left}");
+    assert!(same(top, PAGE_TOP), "{case}: top {top}");
     let margin = rustmusic_player::layout::page_margin(area.width());
     assert!(
-        (top - margin).abs() <= 1.0,
-        "{case}: top {top}, margin {margin}"
+        (left - margin).abs() <= 1.0,
+        "{case}: left {left}, margin {margin}"
     );
 }
 
@@ -2547,7 +2563,7 @@ fn the_scroll_bars_of_the_lists_sit_at_the_page_edge() {
     for size in [egui::vec2(1280.0, 800.0), egui::vec2(900.0, 600.0)] {
         harness.set_size(size);
         harness.run_ok();
-        assert_scroll_reaches_the_edge(&harness, "Clocking In", &format!("tracks {size:?}"));
+        assert_scroll_reaches_the_edge(&harness, "Sandstorm", &format!("tracks {size:?}"));
     }
 }
 
@@ -2584,4 +2600,180 @@ fn the_discord_section_shows_the_switch_and_where_the_connection_is() {
     harness.get_by_label("Off.");
     let (saved, _) = Settings::load(fixture.paths.settings_file.as_ref().unwrap());
     assert!(!saved.discord_presence, "remembered");
+}
+
+/// The pages of the tabs, in order.
+fn tab_pages(harness: &Harness<'_, PlayerApp>) -> Vec<Page> {
+    let app = harness.state();
+    app.tabs().pages(app.page()).cloned().collect()
+}
+
+#[test]
+fn tabs_keep_their_own_pages_and_answer_to_the_keyboard() {
+    let (_fixture, mut harness, _log) = loaded();
+    open_page(&mut harness, "Albums");
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::T);
+    harness.run_ok();
+    assert_eq!(tab_pages(&harness), [Page::Albums, Page::Home]);
+    assert_eq!(harness.state().page(), &Page::Home);
+    open_page(&mut harness, "Tracks");
+
+    // Around with Ctrl+Tab, each with its own page.
+    harness.key_press_modifiers(Modifiers::CTRL, Key::Tab);
+    harness.run_ok();
+    assert_eq!(harness.state().page(), &Page::Albums);
+    harness.key_press_modifiers(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab);
+    harness.run_ok();
+    assert_eq!(harness.state().page(), &Page::Tracks);
+
+    // The back button is the tab's own.
+    button(&harness, "More options for Voice Memo");
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::W);
+    harness.run_ok();
+    assert_eq!(tab_pages(&harness), [Page::Albums]);
+    // The last one stays.
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::W);
+    harness.run_ok();
+    assert_eq!(tab_pages(&harness), [Page::Albums]);
+    button(&harness, "New tab").click();
+    harness.run_ok();
+    assert_eq!(tab_pages(&harness), [Page::Albums, Page::Home]);
+}
+
+#[test]
+fn a_middle_click_or_ctrl_click_opens_an_album_in_a_tab_behind() {
+    let (_fixture, mut harness, _log) = loaded();
+    open_page(&mut harness, "Albums");
+    let card = button(&harness, "Northern Lights").rect().center();
+    harness.hover_at(card);
+    harness.run_ok();
+    for pressed in [true, false] {
+        harness.event(egui::Event::PointerButton {
+            pos: card,
+            button: egui::PointerButton::Middle,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        harness.run_ok();
+    }
+    assert_eq!(harness.state().page(), &Page::Albums, "stays on this page");
+    assert_eq!(harness.state().tabs().count(), 2);
+    button(&harness, "Desert Bloom").click_modifiers(Modifiers::COMMAND);
+    harness.run_ok();
+    assert_eq!(harness.state().page(), &Page::Albums);
+    assert_eq!(harness.state().tabs().count(), 3);
+    let pages = tab_pages(&harness);
+    assert!(matches!(pages.get(1), Some(Page::Album(_))), "{pages:?}");
+    assert!(matches!(pages.get(2), Some(Page::Album(_))), "{pages:?}");
+}
+
+#[test]
+fn what_was_heard_shows_on_the_home_page_until_it_is_cleared() {
+    let (fixture, mut harness, _log) = loaded();
+    assert!(harness.query_by_label("Recently Played").is_none());
+    play_northern_lights(&mut harness);
+    // The tracks last a second or two: half of one is enough to count.
+    let file = fixture.paths.settings_file.as_ref().unwrap();
+    let file = file.with_file_name(rustmusic_player::history::FILE);
+    wait_for(&mut harness, "the play to count", |_| file.exists());
+    open_page(&mut harness, "Home");
+    harness.get_by_label("Recently Played");
+    // The tracks are the ones played most, not the newest.
+    button(&harness, "More options for Polar Night");
+    let newest = "More options for Neon Rain";
+    assert!(harness.query_by_label(newest).is_none());
+
+    // Played from the shelf, only the tracks played are queued.
+    button(&harness, "Polar Night").scroll_to_me();
+    harness.run_ok();
+    button(&harness, "Polar Night").click();
+    harness.run_ok();
+    harness.key_press(Key::Enter);
+    harness.run_ok();
+    let playing = harness.state().playback().current().unwrap();
+    assert_eq!(playing.title, "Polar Night");
+    assert!(upcoming(&harness).is_empty());
+
+    harness.key_press(Key::Space);
+    harness.run_ok();
+    open_page(&mut harness, "Settings");
+    button(&harness, "Clear play history").scroll_to_me();
+    harness.run_ok();
+    button(&harness, "Clear play history").click();
+    harness.run_ok();
+    assert!(is_disabled(&harness, "Clear play history"));
+    open_page(&mut harness, "Home");
+    assert!(harness.query_by_label("Recently Played").is_none());
+}
+
+#[test]
+fn the_window_can_be_closed_while_a_dialog_is_open() {
+    let (_fixture, mut harness, _log) = loaded();
+    let commands = |harness: &Harness<'_, PlayerApp>| {
+        let output = harness
+            .output()
+            .viewport_output
+            .get(&egui::ViewportId::ROOT);
+        output.map(|output| format!("{:?}", output.commands))
+    };
+    harness.state_mut().choose_folder();
+    harness.run_ok();
+    assert!(harness.state().is_picker_open());
+    // One set of buttons, and it works.
+    let minimise = button(&harness, "Minimise").rect().center();
+    harness.hover_at(minimise);
+    harness.run_ok();
+    for pressed in [true, false] {
+        harness.event(egui::Event::PointerButton {
+            pos: minimise,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        harness.step();
+    }
+    let sent = commands(&harness).unwrap_or_default();
+    assert!(sent.contains("Minimized(true)"), "{sent}");
+    assert!(harness.state().is_picker_open(), "the dialog stays");
+}
+
+#[test]
+fn transparency_can_be_turned_off_and_the_choice_is_kept() {
+    let (fixture, mut harness, _log) = loaded();
+    open_page(&mut harness, "Settings");
+    let label = "Reduce transparency";
+    let switch = |harness: &Harness<'_, PlayerApp>| {
+        harness
+            .get_by_role_and_label(Role::CheckBox, label)
+            .scroll_to_me();
+    };
+    switch(&harness);
+    harness.run_ok();
+    harness.get_by_role_and_label(Role::CheckBox, label).click();
+    harness.run_ok();
+    assert!(harness.state().settings().reduce_transparency);
+    let (saved, _) = Settings::load(fixture.paths.settings_file.as_ref().unwrap());
+    assert!(saved.reduce_transparency);
+}
+
+#[test]
+fn the_arrow_keys_move_the_volume_and_the_position() {
+    let (_fixture, mut harness, log) = loaded();
+    play_northern_lights(&mut harness);
+    harness
+        .get_by_role_and_label(Role::Slider, "Volume")
+        .focus();
+    harness.run_ok();
+    let before = harness.state().playback().volume();
+    harness.key_press(Key::ArrowLeft);
+    harness.run_ok();
+    let after = harness.state().playback().volume();
+    assert!((before - after - 0.05).abs() < 0.001, "{before} {after}");
+    calls(&log);
+    harness.get_by_role_and_label(Role::Slider, "Seek").focus();
+    harness.run_ok();
+    harness.key_press(Key::ArrowRight);
+    harness.run_ok();
+    let done = calls(&log);
+    assert!(done.iter().any(|call| call.starts_with("seek")), "{done:?}");
 }

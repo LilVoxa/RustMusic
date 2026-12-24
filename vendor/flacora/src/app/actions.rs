@@ -10,6 +10,8 @@ use crate::{
     services::{self, Service},
     store::{self, ExtensionStatus, Installed, Theme, ThemePreset},
 };
+// Only the standalone app's own file dialogs use these.
+#[cfg(feature = "standalone")]
 use rune::{FileDialogOptions, Tx};
 use std::path::PathBuf;
 
@@ -685,6 +687,7 @@ impl App {
         self.lookup_picker = None;
         self.track_inspector = None;
         self.cover_loading.clear();
+        self.cover_failed.clear();
         self.save_history();
         self.refresh_library_files();
         self.success_undo(

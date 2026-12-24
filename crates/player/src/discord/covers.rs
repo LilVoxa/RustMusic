@@ -31,8 +31,8 @@ pub fn retry_after(failures: u32) -> Duration {
 }
 /// Most albums remembered.
 const MAX_ENTRIES: usize = 10_000;
-/// The rules the answers were found with: 2 since 5.4.1 (every matching release group, then
-/// the recording's), 3 since 5.4.2 (the archive's redirect is believed without following it;
+/// The rules the answers were found with: 2 (every matching release group, then the
+/// recording's), 3 (the archive's redirect is believed without following it;
 /// before, a missing picture behind the redirect could be taken for "none"). A "none" found
 /// with older rules is asked again.
 const RULES: u32 = 3;
@@ -51,7 +51,7 @@ struct Entry {
     address: Option<String>,
     /// When it was learnt (Unix time in seconds).
     checked: u64,
-    /// The rules it was found with (missing in the files of 5.4.0: 1).
+    /// The rules it was found with (missing in the oldest files: 1).
     #[serde(default = "first_rules")]
     rules: u32,
     /// How the address was found: `album` or `recording`.
@@ -336,7 +336,7 @@ mod tests {
         let file = dir.path().join(FILE);
         let album = key("Sunset Drive", "Golden Hour");
         let found_earlier = key("Aurora Fields", "Northern Lights");
-        // The file as 5.4.0 wrote it: no rules, no source.
+        // The file in its oldest form: no rules, no source.
         std::fs::write(
             &file,
             format!(
