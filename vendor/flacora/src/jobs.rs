@@ -47,8 +47,10 @@ pub struct Job {
     pub lookup_file: Option<PathBuf>,
     pub service: Option<&'static Service>,
     pub extension: Installed,
-    /// Option choice per option of `extension`, fixed when the job was added.
+    /// Option choice per option of `extension`, fixed when the job was added or retried.
     pub picks: Vec<usize>,
+    /// The extension said that the track is not there in the quality picked.
+    pub quality_missing: bool,
     pub output: PathBuf,
     pub layout: Layout,
     pub auto_tag: bool,
@@ -106,6 +108,7 @@ impl Job {
             service,
             extension,
             picks,
+            quality_missing: false,
             output: settings.output.clone(),
             layout: settings.layout,
             auto_tag: settings.auto_tag,
@@ -131,6 +134,29 @@ impl Job {
             batch_service: None,
             resolved: None,
         }
+    }
+
+    /// Queues a download again with the next best quality when it failed because the track is
+    /// not there in the one picked; false when that is not why, or nothing lower is left.
+    fn try_lower_quality(&mut self) -> bool {
+        let Status::Failed(error) = &self.status else {
+            return false;
+        };
+        let missing =
+            std::mem::take(&mut self.quality_missing) || protocol::is_about_quality(error);
+        if !missing || self.extension.manifest.kind != Kind::Downloader {
+            return false;
+        }
+        let Some(picks) = self.extension.manifest.with_lower_quality(&self.picks) else {
+            return false;
+        };
+        self.log
+            .push("Not there in this quality: trying the next best".to_owned());
+        self.picks = picks;
+        self.saved.clear();
+        self.quality = None;
+        self.status = Status::Queued;
+        true
     }
 
     pub fn is_running(&self) -> bool {
@@ -241,7 +267,10 @@ fn job_line(job: &mut Job, line: String) -> Option<String> {
         }
         Some(Event::Links(links)) => job.links = links,
         Some(Event::Services(_)) => {}
-        Some(Event::Error(message)) => job.log.push(format!("Error: {message}")),
+        Some(Event::Error { message, quality }) => {
+            job.quality_missing |= quality;
+            job.log.push(format!("Error: {message}"));
+        }
         None if line.starts_with(protocol::PREFIX) => {}
         None if job.extension.manifest.kind == Kind::Resolver
             && line.split_once(':').is_some_and(|(name, url)| {
@@ -732,6 +761,12 @@ impl App {
                     job.saved = std::mem::take(&mut job.fallback_saved);
                 } else {
                     job.fallback_saved.clear();
+                }
+                if job.try_lower_quality() {
+                    self.refresh_tools_if_missing();
+                    self.pump();
+                    self.pump_status_checks();
+                    return;
                 }
                 let enforce_containment = self.link.is_some();
                 if job.status == Status::Done {
@@ -1427,6 +1462,9 @@ fn reset_job_for_retry(job: &mut Job) {
     job.stage = None;
     job.finished = None;
     job.quality = None;
+    job.quality_missing = false;
+    // Filled in from the settings, which may have changed since: the error may have asked for it.
+    job.picks.clear();
     if job.lookup_file.is_none() {
         job.title = None;
         job.artist = None;

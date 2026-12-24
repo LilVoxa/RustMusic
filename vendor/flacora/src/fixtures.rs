@@ -131,6 +131,7 @@ pub fn job(app: &mut App, extension: &str, url: &str, status: Status) -> u64 {
         url: url.into(),
         lookup_file: None,
         service: services::detect(&host),
+        quality_missing: false,
         picks: extension
             .manifest
             .options

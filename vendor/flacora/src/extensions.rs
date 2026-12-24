@@ -19,6 +19,23 @@ pub const MIN_TAG_WRITER_VERSION: Version = Version::new(1, 0, 1);
 pub struct Choice {
     pub value: String,
     pub label: String,
+    /// The quality it asks for: `cd`, `hires` or `best` (the highest there is).
+    #[serde(default)]
+    pub audio_quality: Option<String>,
+    /// The extension takes a lower quality by itself when this one is not there.
+    #[serde(default)]
+    pub allow_lower_quality: bool,
+}
+
+impl Choice {
+    fn quality_rank(&self) -> Option<u8> {
+        match self.audio_quality.as_deref()? {
+            "cd" => Some(1),
+            "hires" => Some(2),
+            "best" => Some(3),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -39,6 +56,27 @@ impl ExtOption {
             .as_ref()
             .and_then(|value| self.choices.iter().position(|c| &c.value == value))
             .unwrap_or(0)
+    }
+
+    /// The choice of the best quality, when this option is about quality.
+    pub fn best_quality(&self) -> Option<usize> {
+        self.next_quality(u8::MAX)
+    }
+
+    /// The choice that lets the extension take a lower quality by itself.
+    pub fn lower_quality_allowed(&self) -> Option<usize> {
+        self.choices.iter().position(|c| c.allow_lower_quality)
+    }
+
+    /// The best of the choices ranked under `rank`.
+    fn next_quality(&self, rank: u8) -> Option<usize> {
+        self.choices
+            .iter()
+            .enumerate()
+            .filter_map(|(index, choice)| Some((choice.quality_rank()?, index)))
+            .filter(|(own, _)| *own < rank)
+            .max_by_key(|(own, _)| *own)
+            .map(|(_, index)| index)
     }
 }
 
@@ -134,6 +172,25 @@ impl Manifest {
                 "Update {} to v{MIN_TAG_WRITER_VERSION} or newer to tag FLAC files.",
                 self.name
             )
+        })
+    }
+
+    /// `picks` with the next best quality, for a track that is not there in the one picked.
+    /// `None` when it was the lowest, and for an extension that has a switch of its own for
+    /// this: turned off, it is the user's choice.
+    pub fn with_lower_quality(&self, picks: &[usize]) -> Option<Vec<usize>> {
+        if self
+            .options
+            .iter()
+            .any(|option| option.lower_quality_allowed().is_some())
+        {
+            return None;
+        }
+        self.options.iter().enumerate().find_map(|(place, option)| {
+            let rank = option.choices.get(*picks.get(place)?)?.quality_rank()?;
+            let mut lower = picks.to_vec();
+            *lower.get_mut(place)? = option.next_quality(rank)?;
+            Some(lower)
         })
     }
 

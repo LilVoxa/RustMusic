@@ -25,6 +25,7 @@ use eframe::egui::load::SizedTexture;
 use eframe::egui::{self, ColorImage, ScrollArea, TextureHandle, TextureOptions, Ui};
 use flacora::app::{App, Page};
 use flacora::catalog::Kind as CatalogKind;
+use flacora::extensions::ExtOption;
 use flacora::store::{self, Installed};
 
 use crate::app::PlayerApp;
@@ -576,29 +577,25 @@ impl FlacoraState {
     }
 }
 
-/// The choices to save for an extension so that it downloads the best quality it offers: the
-/// last choice of its `quality` option (extensions list them from the smallest files to the
-/// best), and with it the last choice of a `fallback` option (take the next best when the
-/// best is not there). Nothing when `saved`, the choices already made (by
-/// `<extension>/<option>`), has one for its quality: the user's choice stays.
+/// The choices to save for an extension so that it downloads the best quality there is of each
+/// track: the best of its `quality` option, and the `fallback` that takes the next best when a
+/// track is not there in that one. An option that `saved` (by `<extension>/<option>`) has a
+/// choice for is left as it is: that one is the user's. Packages that do not say what their
+/// choices stand for list them from the lowest to the best.
 fn best_quality_picks(
     extension: &Installed,
     saved: &BTreeMap<String, String>,
 ) -> Vec<(String, usize)> {
     let manifest = &extension.manifest;
     let unset = |key: &str| !saved.contains_key(&format!("{}/{key}", manifest.id));
-    let last = |key: &str| {
+    let pick = |key: &str, best: fn(&ExtOption) -> Option<usize>| {
         let option = manifest.options.iter().find(|option| option.key == key)?;
-        Some((key.to_owned(), option.choices.len().checked_sub(1)?))
+        let last = option.choices.len().checked_sub(1)?;
+        unset(key).then(|| (key.to_owned(), best(option).unwrap_or(last)))
     };
-    if !unset("quality") {
-        return Vec::new();
-    }
-    let Some(quality) = last("quality") else {
-        return Vec::new();
-    };
-    let fallback = last("fallback").filter(|_| unset("fallback"));
-    std::iter::once(quality).chain(fallback).collect()
+    let quality = pick("quality", ExtOption::best_quality);
+    let fallback = pick("fallback", ExtOption::lower_quality_allowed);
+    quality.into_iter().chain(fallback).collect()
 }
 
 /// Goes on with the download of the album or playlist `title`, which the catalog was asked to
@@ -699,6 +696,8 @@ impl PlayerApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flacora::jobs::Status;
+    use flacora::runner::{JobEvent, JobHandle};
 
     fn extension(manifest: serde_json::Value) -> Installed {
         Installed {
@@ -734,16 +733,120 @@ mod tests {
             best_quality_picks(&downloader, &saved),
             [("quality".to_owned(), 1)]
         );
-        // So does a quality the user chose, with everything else.
+        // So does a quality the user chose; the next best is still taken when it is missing.
         saved.clear();
-        saved.insert("odskyler/quality".to_owned(), "lossless".to_owned());
+        saved.insert("odskyler/quality".to_owned(), "hires".to_owned());
+        assert_eq!(
+            best_quality_picks(&downloader, &saved),
+            [("fallback".to_owned(), 1)]
+        );
+        saved.insert("odskyler/fallback".to_owned(), "off".to_owned());
         assert!(best_quality_picks(&downloader, &saved).is_empty());
+
+        // The best is not always listed last.
+        let named = extension(serde_json::json!({
+            "id": "demeter", "name": "Demeter", "version": "1.0.1", "executable": {}, "args": [],
+            "options": [{"key": "quality", "label": "FLAC Quality", "args": [], "choices": [
+                {"value": "best", "label": "Best Available", "audio_quality": "best"},
+                {"value": "cd", "label": "CD 16-bit", "audio_quality": "cd"},
+                {"value": "hires", "label": "Hi-Res 24-bit", "audio_quality": "hires"}
+            ]}]
+        }));
+        assert_eq!(
+            best_quality_picks(&named, &BTreeMap::new()),
+            [("quality".to_owned(), 0)]
+        );
 
         // An extension with no quality to choose.
         let plain = extension(serde_json::json!({
             "id": "lucida", "name": "Lucida", "version": "1.0.4", "executable": {}, "args": []
         }));
         assert!(best_quality_picks(&plain, &BTreeMap::new()).is_empty());
+    }
+
+    /// A download that ends with this error, for an extension with these options.
+    fn failed_download(options: serde_json::Value, picked: &str, error: &str) -> App {
+        // An engine that is not connected: nothing runs and nothing goes online.
+        let mut app = App::default();
+        app.installed = vec![extension(serde_json::json!({
+            "id": "artemis", "name": "Artemis", "version": "1.0.6", "kind": "downloader",
+            "hosts": ["qobuz.com"], "executable": {}, "args": [], "options": options
+        }))];
+        app.settings
+            .options
+            .insert("artemis/quality".to_owned(), picked.to_owned());
+        app.quick_queue_catalog_track(
+            "https://open.qobuz.com/track/1".to_owned(),
+            "Au DD".to_owned(),
+        );
+        fail(&mut app, error);
+        app
+    }
+
+    fn fail(app: &mut App, error: &str) {
+        let job = app.jobs.first_mut().unwrap();
+        job.status = Status::Running;
+        job.handle = Some(JobHandle::detached());
+        let id = job.id;
+        app.job_event(id, JobEvent::Line(error.to_owned()));
+        app.job_event(id, JobEvent::Exit(Ok(1)));
+    }
+
+    #[test]
+    fn a_quality_that_is_missing_falls_back_to_the_next_best() {
+        let quality = serde_json::json!({
+            "key": "quality", "label": "FLAC Quality", "args": ["--quality", "{value}"], "choices": [
+                {"value": "best", "label": "Best", "audio_quality": "best"},
+                {"value": "cd", "label": "CD 16-bit", "audio_quality": "cd"},
+                {"value": "hires", "label": "Hi-Res", "audio_quality": "hires"}
+            ]
+        });
+        let missing = r#"@flacora {"event":"error","code":"quality_unavailable","message":"Qobuz does not list it."}"#;
+        let mut app = failed_download(serde_json::json!([quality]), "best", missing);
+        assert_eq!(app.jobs[0].status, Status::Queued);
+        assert_eq!(app.jobs[0].picks, [2], "Hi-Res after the best");
+        fail(&mut app, "Error: Hi-Res is not available for this track");
+        assert_eq!(app.jobs[0].status, Status::Queued);
+        assert_eq!(app.jobs[0].picks, [1], "then CD");
+        fail(&mut app, "Error: FLAC is not available for this track");
+        assert!(
+            matches!(&app.jobs[0].status, Status::Failed(why) if why.contains("FLAC is not")),
+            "nothing lower is left"
+        );
+        // What the user picked for the next downloads is not touched.
+        assert_eq!(app.settings.options["artemis/quality"], "best");
+
+        // Any other failure stays one.
+        let app = failed_download(
+            serde_json::json!([quality]),
+            "hires",
+            "Error: Too many requests",
+        );
+        assert!(matches!(app.jobs[0].status, Status::Failed(_)));
+
+        // An extension with its own switch, turned off by the user.
+        let switch = serde_json::json!({
+            "key": "fallback", "label": "Hi-Res Fallback", "default": "off", "args": [], "choices": [
+                {"value": "off", "label": "Off", "allow_lower_quality": false},
+                {"value": "cd", "label": "Allow CD FLAC", "allow_lower_quality": true}
+            ]
+        });
+        let app = failed_download(serde_json::json!([quality, switch]), "hires", missing);
+        assert!(matches!(app.jobs[0].status, Status::Failed(_)));
+    }
+
+    #[test]
+    fn retrying_uses_the_options_as_they_are_now() {
+        let quality = serde_json::json!({
+            "key": "quality", "label": "Quality", "args": [], "choices": [
+                {"value": "cd", "label": "CD"}, {"value": "hires", "label": "Hi-Res"}
+            ]
+        });
+        let mut app = failed_download(serde_json::json!([quality]), "hires", "Error: Busy");
+        assert_eq!(app.jobs[0].picks, [1]);
+        app.retry_failed_jobs();
+        assert_eq!(app.jobs[0].status, Status::Queued);
+        assert!(app.jobs[0].picks.is_empty(), "read again when it starts");
     }
 
     #[test]

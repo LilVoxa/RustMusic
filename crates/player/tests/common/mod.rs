@@ -28,6 +28,7 @@ pub fn job(
         service: flacora::services::detect("tidal.com"),
         extension: extension.clone(),
         picks: Vec::new(),
+        quality_missing: false,
         output: PathBuf::new(),
         layout: flacora::output::Layout::default(),
         auto_tag: false,

@@ -26,7 +26,11 @@ pub enum Event {
     /// A status check's result: services that work right now.
     Services(Vec<String>),
     /// Why the run failed.
-    Error(String),
+    Error {
+        message: String,
+        /// The track exists, but not in the quality asked for.
+        quality: bool,
+    },
 }
 
 fn https_url(value: &str) -> Option<String> {
@@ -62,7 +66,10 @@ pub fn parse(line: &str) -> Option<Event> {
             let share = json["bytes"].as_u64()? as f64 / total as f64;
             Event::Progress(share.clamp(0.0, 1.0) as f32)
         }
-        "error" => Event::Error(non_empty("message")?),
+        "error" => Event::Error {
+            message: non_empty("message")?,
+            quality: text("code") == "quality_unavailable",
+        },
         "saved" => Event::Saved(non_empty("path")?),
         "links" => Event::Links(
             json["links"]
@@ -107,6 +114,15 @@ pub fn error_line(line: &str) -> Option<String> {
     line.strip_prefix("Error: ").map(str::to_owned)
 }
 
+/// Whether an error says that the quality asked for is not there, for extensions that give no
+/// code for it: "Hi-Res is not available for this track", "offers no FLAC stream".
+pub fn is_about_quality(error: &str) -> bool {
+    let error = error.to_lowercase();
+    ["hi-res", "24-bit"].iter().any(|word| error.contains(word))
+        || (error.contains("flac")
+            && (error.contains("not available") || error.contains("no flac")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,7 +134,13 @@ mod tests {
         let unknown = r#"@flacora {"event":"transfer","bytes":25,"total":0}"#;
         assert_eq!(parse(unknown), None);
         let error = r#"@flacora {"event":"error","code":"rate_limited","message":"Wait"}"#;
-        assert_eq!(parse(error), Some(Event::Error("Wait".into())));
+        assert_eq!(
+            parse(error),
+            Some(Event::Error {
+                message: "Wait".into(),
+                quality: false
+            })
+        );
         assert_eq!(parse(r#"@flacora {"event":"error","message":""}"#), None);
     }
 

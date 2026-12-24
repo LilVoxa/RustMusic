@@ -27,6 +27,9 @@ numbers cover.
 
 ### Fixed
 
+- Flacora: a one-click download takes the best quality there is of each track, then the next best,
+  instead of stopping with "Hi-Res is not available for this track". Trying a download again uses
+  the extension's options as they are now.
 - Flacora: "CloakBrowser could not start … ProcessSingleton for your profile directory". A download
   or a check that needs the browser now counts as finished only once the browser is really closed,
   and two windows of RustMusic take turns with it.
