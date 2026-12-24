@@ -237,6 +237,14 @@ fn when_all_fail_it_says_which_were_tried() {
         downloads.finish(),
         &Status::Failed("Said not_found (tried alpha, beta)".to_owned())
     );
+    assert!(
+        downloads.app.connection_may_be_why(),
+        "alpha gave no reason"
+    );
+    // Asked for again, it is no longer failed.
+    let id = downloads.app.jobs[0].id;
+    downloads.app.retry_job(id);
+    assert!(!downloads.app.connection_may_be_why());
     // Not for ever: a user who has to sign in does it once, not for each extension.
     let mut downloads = self::downloads(&[
         ("alpha", Does::Fails("login_required")),
@@ -246,6 +254,14 @@ fn when_all_fail_it_says_which_were_tried() {
         downloads.finish(),
         &Status::Failed("Said login_required".to_owned())
     );
+    assert!(!downloads.app.connection_may_be_why());
+    // Nor when the track is simply not there.
+    let mut downloads = self::downloads(&[("alpha", Does::Fails("not_found"))]);
+    assert_eq!(
+        downloads.finish(),
+        &Status::Failed("Said not_found".to_owned())
+    );
+    assert!(!downloads.app.connection_may_be_why());
 }
 
 #[test]

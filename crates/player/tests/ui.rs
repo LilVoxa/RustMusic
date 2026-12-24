@@ -764,6 +764,19 @@ fn press(harness: &mut Harness<'_, PlayerApp>, label: &str) {
 }
 
 #[test]
+fn flacora_says_that_a_vpn_may_be_why_downloads_fail() {
+    let hint = |harness: &Harness<'_, PlayerApp>| {
+        harness
+            .query_by_label_contains("If you use a VPN, try without it")
+            .is_some()
+    };
+    let (_fixture, mut harness) = flacora_filled();
+    assert!(hint(&harness));
+    press(&mut harness, "Clear Finished");
+    assert!(!hint(&harness), "nothing failed any more");
+}
+
+#[test]
 fn flacora_queue_rows_act_through_their_buttons_and_menus() {
     use flacora::jobs::Status as JobStatus;
     let (_fixture, mut harness) = flacora_filled();

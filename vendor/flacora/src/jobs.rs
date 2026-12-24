@@ -792,7 +792,12 @@ impl App {
                             .find_map(|l| protocol::error_line(l))
                             .unwrap_or(format!("The extension exited with code {code}")),
                     ),
-                    Err(e) => Status::Failed(e),
+                    Err(e) => {
+                        job.attempts
+                            .failure
+                            .get_or_insert_with(|| Failure::new(workflow::NOT_STARTED, e.clone()));
+                        Status::Failed(e)
+                    }
                 };
                 let staging = job.staging.take();
                 if job.saved.is_empty() && !job.fallback_saved.is_empty() {

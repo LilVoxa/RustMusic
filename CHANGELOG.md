@@ -14,6 +14,7 @@ numbers cover.
 - Flacora: a download looks after itself, as in Flacora 1.0.9. When an extension fails, the next one
   that takes the same link is tried. When the network is gone or a site asks to wait, the download
   waits and goes on. An extension that says nothing for 15 minutes is stopped.
+- Flacora: when no extension gets through, the queue says that a VPN may be why.
 - Flacora: file names with the track number, and folders by track artist and album.
 
 ### Changed

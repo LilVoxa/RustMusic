@@ -30,6 +30,9 @@ use crate::widgets::{self, Icon, IconLook};
 
 /// The widest a text field gets (as the search page's).
 const FIELD_MAX: f32 = 720.0;
+/// Above the queue when no extension could get a track through.
+const VPN_HINT: &str =
+    "Downloads failing? If you use a VPN, try without it: many music sites turn VPNs away.";
 /// The widest the settings get (as RustMusic's own).
 const SETTINGS_WIDTH: f32 = 680.0;
 /// The page's width from which the buttons of the queue fit beside its heading.
@@ -326,6 +329,11 @@ impl FlacoraState {
             }
         });
         ui.add_space(6.0);
+        // Once for the list: a whole album fails for the same reason.
+        if app.connection_may_be_why() {
+            note(ui, VPN_HINT, palette.warning);
+            ui.add_space(4.0);
+        }
         let Self { app, covers, .. } = self;
         let filter = app.queue_filter;
         let mut shown = 0;

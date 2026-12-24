@@ -186,6 +186,7 @@ pub fn fill_flacora(app: &mut flacora::app::App, downloads: &Path) {
         "The Velvet Hours",
     );
     failed.show_log = true;
+    failed.attempts.connection = true;
     failed.log = [
         "Resolving https://tidal.com/browse/track/5",
         "Asking lucida.to for the track",

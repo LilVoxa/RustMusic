@@ -49,10 +49,29 @@ impl Failure {
             "cancelled" | "login_required" | "auth_required" | FOLDER
         )
     }
+
+    /// Whether the connection may be why: the site cannot be reached, or turns it away, as
+    /// many do with a VPN. Not when the extension says something else is.
+    fn may_be_the_connection(&self) -> bool {
+        match self.code.as_str() {
+            "network" | "timeout" | "service_unavailable" | "rate_limited" => true,
+            "unknown" => {
+                let message = self.message.to_lowercase();
+                let of_the_track = ["not available", "not found", "no other service"]
+                    .iter()
+                    .any(|words| message.contains(words));
+                message.contains("region")
+                    || !(of_the_track || crate::protocol::is_about_quality(&message))
+            }
+            _ => false,
+        }
+    }
 }
 
 /// The code of a download folder that cannot be used: no extension can help.
 pub const FOLDER: &str = "folder";
+/// The code of an extension that did not even start.
+pub(crate) const NOT_STARTED: &str = "not_started";
 
 /// The runs of a job since the user asked for it.
 #[derive(Clone, Debug, Default)]
@@ -62,6 +81,8 @@ pub struct Attempts {
     runs: u32,
     /// Waits of the current extension.
     waits: u32,
+    /// Whether the connection may be why it failed, a VPN for instance.
+    pub connection: bool,
     /// What the extension said about its failure, until it exits.
     pub failure: Option<Failure>,
     /// When the running extension last said something.
@@ -115,6 +136,7 @@ impl App {
             failure = Failure::new("timeout", "The extension stopped answering");
             job.status = Status::Failed(failure.message.clone());
         }
+        job.attempts.connection |= failure.may_be_the_connection();
         let kind = job.extension.manifest.kind;
         if kind.is_lookup() || job.try_lower_quality(&failure) {
             return;
@@ -201,6 +223,7 @@ impl App {
             if let Some(next) = self.next_extension(index, now) {
                 self.switch_extension(index, next, &failure);
             } else if let Some(job) = self.jobs.get_mut(index) {
+                job.attempts.connection = true;
                 job.status = Status::Failed(failure.message);
             }
         }
@@ -329,6 +352,13 @@ impl App {
             self.pump();
         }
         next
+    }
+
+    /// Whether a download failed for good and the connection may be why.
+    pub fn connection_may_be_why(&self) -> bool {
+        self.jobs
+            .iter()
+            .any(|job| matches!(job.status, Status::Failed(_)) && job.attempts.connection)
     }
 
     /// Whether this track is already queued, running or waiting for a choice.
