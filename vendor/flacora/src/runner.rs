@@ -1,6 +1,7 @@
 //! Runs an extension's executable and streams its output.
 
 use std::{
+    fs::File,
     io::{self, BufRead, BufReader, Read},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -9,7 +10,13 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
+    time::{Duration, Instant},
 };
+
+/// How long the processes of a finished run have to be gone.
+const GONE_WITHIN: Duration = Duration::from_secs(5);
+/// How long a run waits for the browser, which another RustMusic may be using.
+const BROWSER_WAIT: Duration = Duration::from_secs(5 * 60);
 
 /// Maximum bytes buffered per output line before excess bytes are discarded until newline.
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
@@ -58,18 +65,15 @@ impl JobHandle {
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
         if let Ok(mut state) = self.state.lock() {
+            // They stay in the state: the thread that waits for the exit sees to it that
+            // everything they stand for is gone.
             #[cfg(windows)]
-            if let Some(job) = state.job.take() {
-                terminate_job(&job);
+            if let Some(job) = &state.job {
+                terminate_job(job);
             }
             #[cfg(unix)]
-            if let Some(pgid) = state.pgid.take() {
-                let _ = Command::new("kill")
-                    .args(["-KILL", &format!("-{pgid}")])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+            if let Some(pgid) = state.pgid {
+                signal_group("-KILL", pgid);
             }
             if let Some(child) = state.child.as_mut() {
                 let _ = child.kill();
@@ -83,6 +87,37 @@ pub struct Spec {
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
     pub cwd: PathBuf,
+    /// The shared browser's folder, for an extension that starts the browser. Only one run at a
+    /// time may have it, in every RustMusic that is open: the browser refuses to start on a
+    /// profile that another one still uses.
+    pub browser: Option<PathBuf>,
+}
+
+/// Waits for the browser in `folder` to be free and keeps it until the file is dropped (also
+/// when the program ends in any other way). `None` when the run was cancelled meanwhile.
+fn take_browser(folder: &Path, handle: &JobHandle) -> Result<Option<File>, String> {
+    let open = || {
+        std::fs::create_dir_all(folder)?;
+        File::create(folder.join("in-use.lock"))
+    };
+    let file = open().map_err(|e| format!("Could not open the browser's folder: {e}"))?;
+    let until = Instant::now() + BROWSER_WAIT;
+    loop {
+        if handle.is_cancelled() {
+            return Ok(None);
+        }
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < until => {
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err("The browser is busy in another RustMusic window.".into());
+            }
+            // A drive without locks: better a browser that may refuse than none.
+            Err(std::fs::TryLockError::Error(_)) => return Ok(Some(file)),
+        }
+    }
 }
 
 /// Starts the process; every stdout/stderr line and finally the exit arrive through `send`.
@@ -103,6 +138,16 @@ pub fn spawn_into(
         return Ok(());
     }
     std::fs::create_dir_all(&spec.cwd).map_err(|e| e.to_string())?;
+    let browser = match &spec.browser {
+        None => None,
+        Some(folder) => match take_browser(folder, &handle)? {
+            Some(lock) => Some(lock),
+            None => {
+                send(JobEvent::Exit(Ok(-1)));
+                return Ok(());
+            }
+        },
+    };
     let mut command = Command::new(&spec.program);
     command
         .args(&spec.args)
@@ -202,27 +247,51 @@ pub fn spawn_into(
             thread::sleep(std::time::Duration::from_millis(delay_ms));
             delay_ms = (delay_ms * 2).min(20);
         };
-        if let Ok(mut state) = waiter.state.lock() {
-            #[cfg(windows)]
-            if let Some(job) = state.job.take() {
-                terminate_job(&job);
-            }
-            #[cfg(unix)]
-            if let Some(pgid) = state.pgid.take() {
-                let _ = Command::new("kill")
-                    .args(["-KILL", &format!("-{pgid}")])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-            }
+        // The next run may start as soon as this one is reported: a browser that is still
+        // closing would keep its profile from it.
+        #[cfg(windows)]
+        let left = waiter.state.lock().ok().and_then(|mut s| s.job.take());
+        #[cfg(windows)]
+        if let Some(job) = left {
+            let processes = processes_in(&job);
+            terminate_job(&job);
+            // A process lets go of its files a moment after it stops counting as active.
+            wait_until_gone(|| processes.iter().all(has_ended) && processes_in(&job).is_empty());
+        }
+        #[cfg(unix)]
+        let left = waiter.state.lock().ok().and_then(|mut s| s.pgid.take());
+        #[cfg(unix)]
+        if let Some(pgid) = left
+            && signal_group("-KILL", pgid)
+        {
+            wait_until_gone(|| !signal_group("-0", pgid));
         }
         for reader in readers {
             let _ = reader.join();
         }
+        drop(browser);
         send(JobEvent::Exit(exit));
     });
     Ok(())
+}
+
+fn wait_until_gone(gone: impl Fn() -> bool) {
+    let until = Instant::now() + GONE_WITHIN;
+    while !gone() && Instant::now() < until {
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Sends a signal to every process of a group; whether there was one to get it.
+#[cfg(unix)]
+fn signal_group(signal: &str, pgid: u32) -> bool {
+    Command::new("kill")
+        .args([signal, "--", &format!("-{pgid}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 /// Reads until `\n` or `\r`, storing at most `limit` bytes in `out` and discarding any overflow.
@@ -294,6 +363,51 @@ fn terminate_job(job: &std::os::windows::io::OwnedHandle) {
     unsafe {
         let _ = TerminateJobObject(job.as_raw_handle(), 1);
     }
+}
+
+/// The processes of a job that still run, opened to see them end.
+#[cfg(windows)]
+fn processes_in(job: &std::os::windows::io::OwnedHandle) -> Vec<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::{mem, ptr};
+    use windows_sys::Win32::System::{
+        JobObjects::{JobObjectBasicProcessIdList, QueryInformationJobObject},
+        Threading::{OpenProcess, PROCESS_SYNCHRONIZE},
+    };
+    /// JOBOBJECT_BASIC_PROCESS_ID_LIST with room for more processes than a browser has.
+    #[repr(C)]
+    struct Ids {
+        assigned: u32,
+        listed: u32,
+        ids: [usize; 256],
+    }
+    // SAFETY: the structure is laid out as the call expects, as large as it is told, and the
+    // handle is open while `job` is borrowed; a handle from `OpenProcess` is ours to close.
+    unsafe {
+        let mut list: Ids = mem::zeroed();
+        QueryInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectBasicProcessIdList,
+            (&mut list as *mut Ids).cast(),
+            mem::size_of::<Ids>() as u32,
+            ptr::null_mut(),
+        );
+        list.ids
+            .iter()
+            .take(list.listed as usize)
+            .map(|id| OpenProcess(PROCESS_SYNCHRONIZE, 0, *id as u32))
+            .filter(|process| !process.is_null())
+            .map(|process| OwnedHandle::from_raw_handle(process))
+            .collect()
+    }
+}
+
+#[cfg(windows)]
+fn has_ended(process: &std::os::windows::io::OwnedHandle) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject};
+    // SAFETY: the handle is open while it is borrowed.
+    unsafe { WaitForSingleObject(process.as_raw_handle(), 0) == WAIT_OBJECT_0 }
 }
 
 fn name(program: &Path) -> String {
@@ -430,7 +544,7 @@ pub(crate) fn strip_win_verbatim(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{sync::mpsc::channel, time::Duration};
+    use std::sync::mpsc::channel;
 
     #[test]
     fn bounded_line_reader_caps_overflow_and_splits_carriage_returns() {
@@ -460,6 +574,7 @@ mod tests {
                 args: vec!["/C".into(), "echo hello".into()],
                 env: Vec::new(),
                 cwd: dir.path().to_path_buf(),
+                browser: None,
             }
         } else {
             Spec {
@@ -467,6 +582,7 @@ mod tests {
                 args: vec!["-c".into(), "echo hello".into()],
                 env: Vec::new(),
                 cwd: dir.path().to_path_buf(),
+                browser: None,
             }
         };
         let _handle = spawn(
@@ -498,6 +614,7 @@ mod tests {
                 args: vec!["/C".into(), "ping -n 30 127.0.0.1 >nul".into()],
                 env: Vec::new(),
                 cwd: dir.path().to_path_buf(),
+                browser: None,
             }
         } else {
             Spec {
@@ -505,6 +622,7 @@ mod tests {
                 args: vec!["-c".into(), "sleep 30".into()],
                 env: Vec::new(),
                 cwd: dir.path().to_path_buf(),
+                browser: None,
             }
         };
         let handle = spawn(

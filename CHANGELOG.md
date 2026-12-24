@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html); the README says what the
 numbers cover.
 
+## [Unreleased]
+
+### Fixed
+
+- Flacora: "CloakBrowser could not start … ProcessSingleton for your profile directory". A download
+  or a check that needs the browser now counts as finished only once the browser is really closed,
+  and two windows of RustMusic take turns with it.
+
 ## [0.1.0] - 2026-12-24
 
 The first version of RustMusic: a desktop music player for the music files you already have, for

@@ -752,6 +752,7 @@ impl App {
             args,
             env,
             cwd,
+            browser: installed.manifest.browser.then_some(browser),
         };
         std::thread::spawn(move || {
             let timed = process.clone();
