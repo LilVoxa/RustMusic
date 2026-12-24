@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html); the README says what the
 numbers cover.
 
+## [0.1.2] - 2026-12-24
+
+### Added
+
+- Flacora: five more extensions built in, Ares, Artemis, Demeter, Hades and Triton. There are now 27.
+
+### Changed
+
+- An update of RustMusic now updates Flacora's extensions as well: newer versions replace the
+  installed ones and new extensions are added. One you removed stays removed, and one you updated
+  yourself is never replaced by an older version.
+- The built-in extensions are the latest ones. Seven have a new name, and keep your choices:
+  FlacDownloader is now Apollo, Rhythmax is Nereus, Cyan is Hermes, Lucida is Athena, DoubleDouble
+  is Zeus, Monochrome is Poseidon and Zarz is Hera.
+
 ## [0.1.1] - 2026-12-24
 
 ### Fixed
@@ -47,5 +62,6 @@ kept.
 - **The server.** `rustmusic --server` serves a folder's tracks, albums, artists, covers and
   audio over a small local HTTP API.
 
+[0.1.2]: https://github.com/LilVoxa/RustMusic/releases/tag/0.1.2
 [0.1.1]: https://github.com/LilVoxa/RustMusic/releases/tag/0.1.1
 [0.1.0]: https://github.com/LilVoxa/RustMusic/releases/tag/0.1.0

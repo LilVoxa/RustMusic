@@ -664,7 +664,7 @@ impl App {
 
     fn add_installed(&mut self, installed: Installed) {
         let id = installed.manifest.id.clone();
-        let alias = extensions::legacy_web_id(&id);
+        let alias = extensions::former_id(&id);
         self.installed
             .retain(|i| i.manifest.id != id && alias != Some(i.manifest.id.as_str()));
         if alias.is_some() && self.catalog.provider.as_deref() == alias {
@@ -675,6 +675,9 @@ impl App {
             .sort_by_key(|i| i.manifest.name.to_lowercase());
         if let Some(alias) = alias {
             self.forget_status(alias);
+            if self.settings.rename_extension(alias, &id) {
+                self.save_settings();
+            }
         }
         self.forget_status(&id);
         self.pending_checks.insert(id);

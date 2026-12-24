@@ -5,7 +5,7 @@ members = ["crates/core", "crates/server", "crates/player"]
 exclude = ["vendor/flacora"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.100"
 authors = ["Needles"]
@@ -13,8 +13,8 @@ license = "MIT"
 repository = "https://github.com/LilVoxa/RustMusic"
 
 [workspace.dependencies]
-rustmusic-core = { path = "crates/core", version = "0.1.1" }
-rustmusic-server = { path = "crates/server", version = "0.1.1" }
+rustmusic-core = { path = "crates/core", version = "0.1.2" }
+rustmusic-server = { path = "crates/server", version = "0.1.2" }
 
 actix-cors = "0.7.2"
 actix-files = "0.7.6"

@@ -241,6 +241,7 @@ fn job_line(job: &mut Job, line: String) -> Option<String> {
         }
         Some(Event::Links(links)) => job.links = links,
         Some(Event::Services(_)) => {}
+        Some(Event::Error(message)) => job.log.push(format!("Error: {message}")),
         None if line.starts_with(protocol::PREFIX) => {}
         None if job.extension.manifest.kind == Kind::Resolver
             && line.split_once(':').is_some_and(|(name, url)| {
@@ -665,8 +666,11 @@ impl App {
                     ));
                 }
                 if has_monochrome {
-                    env.retain(|(key, _)| !key.eq_ignore_ascii_case("FLACORA_MONOCHROME"));
-                    env.push(("FLACORA_MONOCHROME".into(), "1".into()));
+                    // The name resolvers know it by, before and after it became Poseidon.
+                    for name in ["FLACORA_MONOCHROME", "FLACORA_POSEIDON"] {
+                        env.retain(|(key, _)| !key.eq_ignore_ascii_case(name));
+                        env.push((name.into(), "1".into()));
+                    }
                 }
                 let spec = runner::Spec {
                     program,

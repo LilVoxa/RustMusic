@@ -1,6 +1,6 @@
 //! Structured lines extensions print when `FLACORA_EVENTS=1` is set:
-//! `@flacora {"event": "track" | "quality" | "stage" | "progress" | "saved", ...}`;
-//! resolvers print `links` and status checks print `services`.
+//! `@flacora {"event": "track" | "quality" | "stage" | "progress" | "transfer" | "saved" |
+//! "error", ...}`; resolvers print `links` and status checks print `services`.
 //! Everything else an extension prints is plain log text.
 
 use crate::{extensions, services};
@@ -25,6 +25,8 @@ pub enum Event {
     Links(Vec<(String, String)>),
     /// A status check's result: services that work right now.
     Services(Vec<String>),
+    /// Why the run failed.
+    Error(String),
 }
 
 fn https_url(value: &str) -> Option<String> {
@@ -54,6 +56,13 @@ pub fn parse(line: &str) -> Option<Event> {
         "quality" => Event::Quality(non_empty("text")?),
         "stage" => Event::Stage(non_empty("text")?),
         "progress" => Event::Progress(json["value"].as_f64()?.clamp(0.0, 1.0) as f32),
+        // Bytes so far: a progress only when the size is known.
+        "transfer" => {
+            let total = json["total"].as_u64().filter(|total| *total > 0)?;
+            let share = json["bytes"].as_u64()? as f64 / total as f64;
+            Event::Progress(share.clamp(0.0, 1.0) as f32)
+        }
+        "error" => Event::Error(non_empty("message")?),
         "saved" => Event::Saved(non_empty("path")?),
         "links" => Event::Links(
             json["links"]
@@ -101,6 +110,17 @@ pub fn error_line(line: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transfers_and_errors_parse() {
+        let transfer = r#"@flacora {"event":"transfer","bytes":25,"total":100}"#;
+        assert_eq!(parse(transfer), Some(Event::Progress(0.25)));
+        let unknown = r#"@flacora {"event":"transfer","bytes":25,"total":0}"#;
+        assert_eq!(parse(unknown), None);
+        let error = r#"@flacora {"event":"error","code":"rate_limited","message":"Wait"}"#;
+        assert_eq!(parse(error), Some(Event::Error("Wait".into())));
+        assert_eq!(parse(r#"@flacora {"event":"error","message":""}"#), None);
+    }
 
     #[test]
     fn events_parse_and_plain_lines_do_not() {

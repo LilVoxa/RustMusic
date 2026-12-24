@@ -307,6 +307,34 @@ pub fn save_settings(paths: &Paths, settings: &Settings) -> Result<(), String> {
     })
 }
 
+impl Settings {
+    /// Moves the choices made for a renamed extension to its new id; true when there were any.
+    pub fn rename_extension(&mut self, old: &str, new: &str) -> bool {
+        let mut changed = false;
+        for id in self.preferred.values_mut().filter(|id| *id == old) {
+            new.clone_into(id);
+            changed = true;
+        }
+        let prefix = format!("{old}/");
+        let moved: Vec<String> = self
+            .options
+            .keys()
+            .filter(|key| key.starts_with(&prefix))
+            .cloned()
+            .collect();
+        for key in moved {
+            if let Some(value) = self.options.remove(&key) {
+                let option = &key[prefix.len()..];
+                self.options
+                    .entry(format!("{new}/{option}"))
+                    .or_insert(value);
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
 /// Preserves a corrupt JSON file beside its original path before defaults overwrite it.
 pub fn backup_corrupt(path: &Path) {
     let mut name = path.as_os_str().to_os_string();
@@ -764,12 +792,12 @@ fn install_file_locked(
     if let Some(message) = manifest.tag_writer_update() {
         return Err(message);
     }
-    if let Some(new) = extensions::web_replacement(&manifest.id)
+    if let Some(new) = extensions::replacement(&manifest.id)
         && paths.extension(new).join("extension.json").is_file()
     {
         return Err(format!("Use the installed {new} extension."));
     }
-    let alias = extensions::legacy_web_id(&manifest.id);
+    let alias = extensions::former_id(&manifest.id);
     if !can_replace(&manifest.id) || alias.is_some_and(|legacy| !can_replace(legacy)) {
         return Err(format!(
             "{} is in use. Try dropping the package again when it is idle.",
@@ -839,6 +867,13 @@ fn install_file_locked(
     let _ = staging.keep();
     if let Some((_, backup)) = archived {
         let _ = fs::remove_dir_all(&backup);
+    }
+    if let Some(legacy) = alias {
+        // What it kept (a session, a cache) goes on under the new name.
+        let (old, new) = (paths.data(legacy), paths.data(&installed.manifest.id));
+        if old.is_dir() && !new.exists() {
+            let _ = fs::rename(old, new);
+        }
     }
     Ok(installed)
 }

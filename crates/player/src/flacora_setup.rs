@@ -1,12 +1,13 @@
 //! Flacora's data folder, made ready before Flacora loads it: the standalone Flacora's data
 //! copied in on the first start, settings that put downloads in RustMusic's music folder, and
-//! the extensions that come with RustMusic, each installed once.
+//! the extensions that come with RustMusic, installed once and updated with it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use flacora::extensions;
 use flacora::output::{Folders, Layout};
 use flacora::store::{self, Paths, Settings};
 
@@ -28,7 +29,7 @@ pub struct Setup {
     pub home: PathBuf,
     /// The standalone Flacora's data folder, copied into `home` when `home` does not exist.
     pub import: Option<PathBuf>,
-    /// The packages to install once each.
+    /// The packages to install, or to update what is installed with.
     pub bundled: BundledExtensions,
     /// RustMusic's music folder, where downloads go by default.
     pub music_folder: Option<PathBuf>,
@@ -36,8 +37,7 @@ pub struct Setup {
 
 /// Copies the standalone Flacora's data into `home` when `home` does not exist yet, writes
 /// settings that put downloads in RustMusic's music folder when there are none, then installs
-/// the bundled packages that were never offered, except those whose extension is already
-/// installed. Each failure is logged and the rest goes on: Flacora then starts with what is
+/// the bundled packages that were never offered (see [`install_bundled`]). Each failure is logged and the rest goes on: Flacora then starts with what is
 /// there.
 pub fn prepare(setup: &Setup) {
     if let Some(import) = &setup.import {
@@ -139,8 +139,10 @@ fn write_default_settings(paths: &Paths, music_folder: Option<&Path>) {
     }
 }
 
-/// Installs each bundled package that was never offered, unless its extension is installed
-/// already (never an older version over a newer one), and remembers it as offered.
+/// Installs each bundled package that was never offered, and remembers it as offered. It
+/// replaces an older version of its extension, also one from before the extension was renamed,
+/// but never a newer one. A package that fails is tried again at the next start (its extension
+/// may be in use in another window). An extension removed by hand stays removed when a new version comes.
 fn install_bundled(paths: &Paths, bundled: BundledExtensions) {
     if bundled.is_empty() {
         return;
@@ -150,23 +152,51 @@ fn install_bundled(paths: &Paths, bundled: BundledExtensions) {
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default();
-    let installed: BTreeSet<String> = store::load_installed(paths)
-        .into_iter()
-        .map(|installed| installed.manifest.id)
+    let known: BTreeSet<String> = offered
+        .iter()
+        .filter_map(|name| package_id(name))
+        .map(str::to_owned)
         .collect();
+    let installed: BTreeMap<String, String> = store::load_installed(paths)
+        .into_iter()
+        .map(|installed| (installed.manifest.id, installed.manifest.version))
+        .collect();
+    let mut settings = store::load_settings(paths);
+    let mut renamed = false;
     let mut changed = false;
     for (name, bytes) in bundled {
-        if !offered.insert((*name).to_owned()) {
+        if offered.contains(*name) {
             continue;
         }
-        changed = true;
-        if package_id(name).is_some_and(|id| installed.contains(id)) {
+        let id = package_id(name).unwrap_or_default();
+        let former = extensions::former_id(id).filter(|former| installed.contains_key(*former));
+        let wanted = match installed.get(id) {
+            Some(version) => {
+                package_version(name).is_some_and(|new| extensions::is_newer(new, version))
+            }
+            None => {
+                let offered_before = known.contains(id)
+                    || extensions::former_id(id).is_some_and(|former| known.contains(former));
+                former.is_some() || !offered_before
+            }
+        };
+        if !wanted {
+            changed |= offered.insert((*name).to_owned());
             continue;
         }
         match install_package(paths, name, bytes) {
-            Ok(()) => log::info!("installed the bundled extension {name}"),
+            Ok(()) => {
+                log::info!("installed the bundled extension {name}");
+                changed |= offered.insert((*name).to_owned());
+                if let Some(former) = former {
+                    renamed |= settings.rename_extension(former, id);
+                }
+            }
             Err(error) => log::warn!("cannot install the bundled extension {name}: {error}"),
         }
+    }
+    if renamed && let Err(error) = store::save_settings(paths, &settings) {
+        log::warn!("cannot keep the choices made for renamed extensions: {error}");
     }
     if changed {
         let written = serde_json::to_string_pretty(&offered)
@@ -192,11 +222,19 @@ fn install_package(paths: &Paths, name: &str, bytes: &[u8]) -> Result<(), String
 
 /// The extension a package file is named after: `tidal-web-1.0.3.fext` holds `tidal-web`.
 fn package_id(name: &str) -> Option<&str> {
-    let stem = name.strip_suffix(".fext")?;
-    let (id, version) = stem.rsplit_once('-')?;
+    split_package_name(name).map(|(id, _)| id)
+}
+
+/// The version in a package's file name.
+fn package_version(name: &str) -> Option<&str> {
+    split_package_name(name).map(|(_, version)| version)
+}
+
+fn split_package_name(name: &str) -> Option<(&str, &str)> {
+    let (id, version) = name.strip_suffix(".fext")?.rsplit_once('-')?;
     version
         .starts_with(|character: char| character.is_ascii_digit())
-        .then_some(id)
+        .then_some((id, version))
 }
 
 #[cfg(test)]
@@ -217,6 +255,7 @@ mod tests {
         assert_eq!(package_id("tidal-web-1.0.3.fext"), Some("tidal-web"));
         assert_eq!(package_id("cyan-dl-1.0.2.fext"), Some("cyan-dl"));
         assert_eq!(package_id("zarz-1.0.0.fext"), Some("zarz"));
+        assert_eq!(package_version("cyan-dl-1.0.2.fext"), Some("1.0.2"));
         assert_eq!(package_id("notes.txt"), None);
         assert_eq!(package_id("no-version.fext"), None);
     }
@@ -302,7 +341,7 @@ mod tests {
     }
 
     #[test]
-    fn each_bundled_package_is_offered_once() {
+    fn a_package_that_fails_is_tried_again() {
         let work = tempfile::tempdir().unwrap();
         let home = work.path().join("flacora");
         let bundled: BundledExtensions = &[("broken-1.0.0.fext", b"not a package")];
@@ -312,9 +351,7 @@ mod tests {
             ..setup(&home)
         });
 
-        let offered: BTreeSet<String> =
-            serde_json::from_str(&fs::read_to_string(home.join(OFFERED_FILE)).unwrap()).unwrap();
-        assert!(offered.contains("broken-1.0.0.fext"));
+        assert!(!home.join(OFFERED_FILE).exists(), "not taken for installed");
         assert!(store::load_installed(&Paths { root: home.clone() }).is_empty());
         // No folder of the attempt is left behind.
         let leftovers: Vec<_> = fs::read_dir(&home)
@@ -370,14 +407,116 @@ mod tests {
         );
     }
 
+    /// An installed extension as a start finds it: only its manifest matters here.
+    fn installed_before(home: &Path, id: &str, version: &str) {
+        let folder = home.join("extensions").join(id);
+        fs::create_dir_all(&folder).unwrap();
+        let manifest = serde_json::json!({
+            "id": id, "name": id, "version": version, "kind": "downloader",
+            "description": "example.com", "services": ["Tidal"], "hosts": ["tidal.com"],
+            "executable": {}, "args": ["{url}"],
+        });
+        fs::write(folder.join("extension.json"), manifest.to_string()).unwrap();
+    }
+
+    fn versions(home: &Path) -> Vec<(String, String)> {
+        store::load_installed(&Paths {
+            root: home.to_path_buf(),
+        })
+        .into_iter()
+        .map(|installed| (installed.manifest.id, installed.manifest.version))
+        .collect()
+    }
+
+    fn bundled(names: &[&'static str]) -> BundledExtensions {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor/extensions");
+        let packages: Vec<(&'static str, &'static [u8])> = names
+            .iter()
+            .map(|name| {
+                let bytes = fs::read(folder.join(name)).unwrap();
+                (*name, &*Box::leak(bytes.into_boxed_slice()))
+            })
+            .collect();
+        Box::leak(packages.into_boxed_slice())
+    }
+
+    fn pair(id: &str, version: &str) -> (String, String) {
+        (id.to_owned(), version.to_owned())
+    }
+
+    /// What 0.1.0 installed is replaced by the new packages, under their new names, and the
+    /// choices and the data go with them.
+    #[test]
+    fn a_new_version_updates_what_an_older_one_installed() {
+        let work = tempfile::tempdir().unwrap();
+        let home = work.path().join("flacora");
+        installed_before(&home, "lucida", "1.0.4");
+        installed_before(&home, "musicbrainz", "1.0.1");
+        fs::create_dir_all(home.join("data/lucida")).unwrap();
+        fs::write(home.join("data/lucida/session"), "kept").unwrap();
+        fs::write(
+            home.join(OFFERED_FILE),
+            r#"["lucida-1.0.4.fext", "musicbrainz-1.0.1.fext"]"#,
+        )
+        .unwrap();
+        let paths = Paths { root: home.clone() };
+        let mut settings = Settings::default();
+        settings.preferred.insert("tidal".into(), "lucida".into());
+        settings
+            .options
+            .insert("lucida/quality".into(), "cd".into());
+        store::save_settings(&paths, &settings).unwrap();
+
+        prepare(&Setup {
+            bundled: bundled(&["athena-1.0.10.fext", "musicbrainz-1.0.3.fext"]),
+            ..setup(&home)
+        });
+
+        let mut found = versions(&home);
+        found.sort();
+        assert_eq!(
+            found,
+            [pair("athena", "1.0.10"), pair("musicbrainz", "1.0.3")]
+        );
+        assert!(home.join("data/athena/session").is_file());
+        let settings = store::load_settings(&paths);
+        assert_eq!(settings.preferred["tidal"], "athena");
+        assert_eq!(settings.options["athena/quality"], "cd");
+        assert!(!settings.options.contains_key("lucida/quality"));
+    }
+
+    #[test]
+    fn a_new_version_leaves_removed_and_newer_extensions_alone() {
+        let work = tempfile::tempdir().unwrap();
+        let home = work.path().join("flacora");
+        // Lucida and LRCLIB were removed by hand, MusicBrainz was updated by hand.
+        installed_before(&home, "musicbrainz", "2.0.0");
+        fs::write(
+            home.join(OFFERED_FILE),
+            r#"["lucida-1.0.4.fext", "lrclib-1.0.1.fext", "musicbrainz-1.0.1.fext"]"#,
+        )
+        .unwrap();
+
+        prepare(&Setup {
+            bundled: bundled(&[
+                "athena-1.0.10.fext",
+                "lrclib-1.0.3.fext",
+                "musicbrainz-1.0.3.fext",
+            ]),
+            ..setup(&home)
+        });
+
+        assert_eq!(versions(&home), [pair("musicbrainz", "2.0.0")]);
+    }
+
     /// One of the packages that come with RustMusic, installed as the first start does it.
     #[test]
     fn a_bundled_package_is_installed() {
         let package = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../vendor/extensions/musicbrainz-1.0.1.fext");
+            .join("../../vendor/extensions/musicbrainz-1.0.3.fext");
         let bytes: &'static [u8] = Box::leak(fs::read(&package).unwrap().into_boxed_slice());
         let bundled: BundledExtensions =
-            Box::leak(vec![("musicbrainz-1.0.1.fext", bytes)].into_boxed_slice());
+            Box::leak(vec![("musicbrainz-1.0.3.fext", bytes)].into_boxed_slice());
         let work = tempfile::tempdir().unwrap();
         let home = work.path().join("flacora");
 

@@ -195,8 +195,8 @@ paused where you left it.
   artists. Download a track, or a whole album or playlist, with one click.
 - **Library.** Everything you downloaded: play it, show it in its folder, inspect the file, add
   lyrics or metadata, export the list, download it again.
-- **Extensions.** RustMusic comes with all 22 of Flacora's extensions and installs each once.
-  One you remove stays removed. Add others by dropping a `.fext` package on the window; more
+- **Extensions.** RustMusic comes with all 27 of Flacora's extensions, and an
+  update of RustMusic updates them too. One you remove stays removed. Add others by dropping a `.fext` package on the window; more
   are on [Rentry](https://rentry.org/flacora).
 - **Settings.** Where downloads go, how files and folders are named, which extension serves
   each service, and how many downloads run at once.
@@ -329,7 +329,7 @@ RustMusic.app/Contents/MacOS/rustmusic --server        # macOS
 .\RustMusic-<version>-windows-x64.exe --server         # Windows
 ```
 
-It logs `RustMusic 0.1.1 listening on http://127.0.0.1:8080` and runs until you stop it. No
+It logs `RustMusic 0.1.2 listening on http://127.0.0.1:8080` and runs until you stop it. No
 setting is required. Then:
 
 ```sh
@@ -344,7 +344,7 @@ and `/stream` (the audio file).
 | Route          | Parameters                           | Answer                                                         |
 | -------------- | ------------------------------------ | -------------------------------------------------------------- |
 | `/`            | none                                 | A welcome message and the version.                             |
-| `/health`      | none                                 | `{"status": "ok", "version": "0.1.1", "online": true}`         |
+| `/health`      | none                                 | `{"status": "ok", "version": "0.1.2", "online": true}`         |
 | `/tracks`      | `path`: folder                       | The folder's tracks, and the files that could not be read.     |
 | `/albums`      | `path`: folder                       | The same, grouped by album.                                    |
 | `/artists`     | `path`: folder                       | The same, grouped by artist.                                   |

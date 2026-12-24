@@ -145,20 +145,50 @@ impl Manifest {
 /// Keep the established fallback order for installed downloaders and resolvers.
 /// Other extensions sort by name after these.
 pub fn rank(id: &str) -> usize {
+    let id = replacement(id).unwrap_or(id);
     [
-        "flacdownloader",
-        "odskyler",
-        "cyan-dl",
-        "lucida",
-        "doubledouble",
-        "monochrome",
-        "zarz",
-        "odesli",
-        "squigly",
+        "apollo", "nereus", "hermes", "athena", "zeus", "poseidon", "hera", "odesli", "squigly",
     ]
     .iter()
     .position(|&known| known == id)
     .unwrap_or(usize::MAX)
+}
+
+/// Downloaders that came back under another name: the old id and the new one.
+const DOWNLOADER_RENAMES: [(&str, &str); 7] = [
+    ("flacdownloader", "apollo"),
+    ("odskyler", "nereus"),
+    ("cyan-dl", "hermes"),
+    ("lucida", "athena"),
+    ("doubledouble", "zeus"),
+    ("monochrome", "poseidon"),
+    ("zarz", "hera"),
+];
+
+/// True when `version` is newer than `than`; false when either is not a version.
+pub fn is_newer(version: &str, than: &str) -> bool {
+    Version::parse(version)
+        .is_ok_and(|version| Version::parse(than).is_ok_and(|than| version > than))
+}
+
+/// The id this extension had before it was renamed.
+pub fn former_id(new_id: &str) -> Option<&'static str> {
+    legacy_web_id(new_id).or_else(|| {
+        DOWNLOADER_RENAMES
+            .iter()
+            .find(|(_, new)| *new == new_id)
+            .map(|(old, _)| *old)
+    })
+}
+
+/// The id a renamed extension has now.
+pub fn replacement(old_id: &str) -> Option<&'static str> {
+    web_replacement(old_id).or_else(|| {
+        DOWNLOADER_RENAMES
+            .iter()
+            .find(|(old, _)| *old == old_id)
+            .map(|(_, new)| *new)
+    })
 }
 
 const WEB_RENAMES: [(&str, &str); 5] = [
@@ -292,6 +322,7 @@ fn is_disallowed_env_key(key: &str) -> bool {
         "FLACORA_EVENTS"
             | "FLACORA_HOME"
             | "FLACORA_MONOCHROME"
+            | "FLACORA_POSEIDON"
             | "PATH"
             | "PATHEXT"
             | "LD_PRELOAD"
