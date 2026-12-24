@@ -285,13 +285,18 @@ fn wait_until_gone(gone: impl Fn() -> bool) {
 /// Sends a signal to every process of a group; whether there was one to get it.
 #[cfg(unix)]
 fn signal_group(signal: &str, pgid: u32) -> bool {
-    Command::new("kill")
-        .args([signal, "--", &format!("-{pgid}")])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+    let group = format!("-{pgid}");
+    let sent = |args: &[&str]| {
+        Command::new("kill")
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    // Not every system's `kill` knows the `--` before a group, and some need it.
+    sent(&[signal, "--", &group]) || sent(&[signal, &group])
 }
 
 /// Reads until `\n` or `\r`, storing at most `limit` bytes in `out` and discarding any overflow.

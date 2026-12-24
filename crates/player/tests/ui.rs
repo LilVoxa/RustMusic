@@ -1223,6 +1223,10 @@ fn home_shows_what_was_added_last_first() {
         upcoming(&harness).first().map(String::as_str),
         Some("Taxi Lights")
     );
+    // Paused: once it has been heard for a moment, the home page gets a shelf of what was
+    // played, and everything below it moves.
+    harness.key_press(Key::Space);
+    harness.run_ok();
 
     // The artists shelf is further down: scrolled to the end, it clears the floating player.
     for _ in 0..6 {

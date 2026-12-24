@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html); the README says what the
 numbers cover.
 
-## [Unreleased]
+## [0.1.1] - 2026-12-24
 
 ### Fixed
 
@@ -47,4 +47,5 @@ kept.
 - **The server.** `rustmusic --server` serves a folder's tracks, albums, artists, covers and
   audio over a small local HTTP API.
 
+[0.1.1]: https://github.com/LilVoxa/RustMusic/releases/tag/0.1.1
 [0.1.0]: https://github.com/LilVoxa/RustMusic/releases/tag/0.1.0
