@@ -70,7 +70,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSHumanReadableCopyright</key>
-  <string>Copyright (c) 2023-2026 Needles. MIT License.</string>
+  <string>Copyright (c) 2023-2026 LilVoxa. MIT License.</string>
 </dict>
 </plist>
 PLIST

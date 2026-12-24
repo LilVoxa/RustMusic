@@ -1126,7 +1126,7 @@ fn the_settings_show_the_licences_of_rustmusic_and_its_font() {
     assert_eq!(harness.state().licences_geometry(), None);
     open_licences(&mut harness);
     harness.get_by_label("Inter, the interface font");
-    harness.get_by_label_contains("Copyright (c) 2023-2026 Needles");
+    harness.get_by_label_contains("Copyright (c) 2023-2026 LilVoxa");
     harness.get_by_label_contains("SIL OPEN FONT LICENSE Version 1.1");
 
     // In the middle of the player's window, about 640 points wide and 70% of its height.
