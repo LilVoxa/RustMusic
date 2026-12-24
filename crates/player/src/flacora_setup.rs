@@ -6,6 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 use flacora::extensions;
 use flacora::output::{Folders, Layout};
@@ -48,6 +50,7 @@ pub fn prepare(setup: &Setup) {
     };
     write_default_settings(&paths, setup.music_folder.as_deref());
     install_bundled(&paths, setup.bundled);
+    settle_renames(&paths);
 }
 
 /// Copies `from` to `to` when `to` does not exist: into a hidden folder next to it first, so
@@ -142,7 +145,8 @@ fn write_default_settings(paths: &Paths, music_folder: Option<&Path>) {
 /// Installs each bundled package that was never offered, and remembers it as offered. It
 /// replaces an older version of its extension, also one from before the extension was renamed,
 /// but never a newer one. A package that fails is tried again at the next start (its extension
-/// may be in use in another window). An extension removed by hand stays removed when a new version comes.
+/// may be in use in another window). An extension removed by hand stays removed when a new
+/// version comes. Several packages are unpacked at once.
 fn install_bundled(paths: &Paths, bundled: BundledExtensions) {
     if bundled.is_empty() {
         return;
@@ -157,46 +161,40 @@ fn install_bundled(paths: &Paths, bundled: BundledExtensions) {
         .filter_map(|name| package_id(name))
         .map(str::to_owned)
         .collect();
-    let installed: BTreeMap<String, String> = store::load_installed(paths)
-        .into_iter()
-        .map(|installed| (installed.manifest.id, installed.manifest.version))
-        .collect();
-    let mut settings = store::load_settings(paths);
-    let mut renamed = false;
+    let mut installed = BTreeMap::new();
+    let mut foreign = BTreeSet::new();
+    for extension in store::load_installed(paths) {
+        if extension.is_for_another_system() {
+            foreign.insert(extension.manifest.id.clone());
+        }
+        installed.insert(extension.manifest.id, extension.manifest.version);
+    }
     let mut changed = false;
+    let mut wanted_packages = Vec::new();
     for (name, bytes) in bundled {
-        if offered.contains(*name) {
+        let id = package_id(name).unwrap_or_default();
+        if offered.contains(*name) && !foreign.contains(id) {
             continue;
         }
-        let id = package_id(name).unwrap_or_default();
         let former = extensions::former_id(id).filter(|former| installed.contains_key(*former));
         let wanted = match installed.get(id) {
-            Some(version) => {
-                package_version(name).is_some_and(|new| extensions::is_newer(new, version))
-            }
+            Some(version) => package_version(name).is_some_and(|new| {
+                extensions::is_newer(new, version) || (foreign.contains(id) && new == version)
+            }),
             None => {
                 let offered_before = known.contains(id)
                     || extensions::former_id(id).is_some_and(|former| known.contains(former));
                 former.is_some() || !offered_before
             }
         };
-        if !wanted {
+        if wanted {
+            wanted_packages.push((*name, *bytes));
+        } else {
             changed |= offered.insert((*name).to_owned());
-            continue;
-        }
-        match install_package(paths, name, bytes) {
-            Ok(()) => {
-                log::info!("installed the bundled extension {name}");
-                changed |= offered.insert((*name).to_owned());
-                if let Some(former) = former {
-                    renamed |= settings.rename_extension(former, id);
-                }
-            }
-            Err(error) => log::warn!("cannot install the bundled extension {name}: {error}"),
         }
     }
-    if renamed && let Err(error) = store::save_settings(paths, &settings) {
-        log::warn!("cannot keep the choices made for renamed extensions: {error}");
+    for name in install_packages(paths, &wanted_packages) {
+        changed |= offered.insert(name.to_owned());
     }
     if changed {
         let written = serde_json::to_string_pretty(&offered)
@@ -208,16 +206,66 @@ fn install_bundled(paths: &Paths, bundled: BundledExtensions) {
     }
 }
 
-/// Writes the package to a hidden folder in Flacora's data folder and installs it from there.
-fn install_package(paths: &Paths, name: &str, bytes: &[u8]) -> Result<(), String> {
-    fs::create_dir_all(&paths.root).map_err(|error| error.to_string())?;
-    let folder = tempfile::Builder::new()
-        .prefix(".bundled-")
-        .tempdir_in(&paths.root)
-        .map_err(|error| error.to_string())?;
-    let file = folder.path().join(name);
-    fs::write(&file, bytes).map_err(|error| error.to_string())?;
-    store::install_file(paths, &file, |_| true).map(|_| ())
+/// Finishes what a rename leaves to do, at every start, so that one cut short is made good at
+/// the next: the choices made for the former name go to the new one, and an extension
+/// installed under both names keeps the new one only.
+fn settle_renames(paths: &Paths) {
+    let installed: BTreeSet<String> = store::load_installed(paths)
+        .into_iter()
+        .map(|installed| installed.manifest.id)
+        .collect();
+    let mut settings = store::load_settings(paths);
+    let mut renamed = false;
+    for id in &installed {
+        let Some(former) = extensions::former_id(id) else {
+            continue;
+        };
+        if installed.contains(former)
+            && let Err(error) = store::remove(paths, former)
+        {
+            log::warn!("{error}");
+            continue;
+        }
+        renamed |= settings.rename_extension(former, id);
+    }
+    if renamed && let Err(error) = store::save_settings(paths, &settings) {
+        log::warn!("cannot keep the choices made for renamed extensions: {error}");
+    }
+}
+
+/// How many packages are unpacked at once: each holds some 40 MB of memory meanwhile.
+const UNPACKED_AT_ONCE: usize = 4;
+
+/// Installs the packages, several at once, and returns the names of those that went in.
+fn install_packages<'a>(paths: &Paths, packages: &[(&'a str, &[u8])]) -> Vec<&'a str> {
+    let next = AtomicUsize::new(0);
+    let install = || {
+        let mut done = Vec::new();
+        while let Some((name, bytes)) = packages.get(next.fetch_add(1, Ordering::Relaxed)) {
+            match store::install_bytes(paths, bytes, |_| true) {
+                Ok(_) => {
+                    log::info!("installed the bundled extension {name}");
+                    done.push(*name);
+                }
+                Err(error) => {
+                    log::warn!("cannot install the bundled extension {name}: {error}");
+                }
+            }
+        }
+        done
+    };
+    let threads = thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(UNPACKED_AT_ONCE)
+        .min(packages.len());
+    thread::scope(|scope| {
+        let workers: Vec<_> = (1..threads).map(|_| scope.spawn(install)).collect();
+        let mut done = install();
+        for worker in workers {
+            done.extend(worker.join().unwrap_or_default());
+        }
+        done
+    })
 }
 
 /// The extension a package file is named after: `tidal-web-1.0.3.fext` holds `tidal-web`.
@@ -483,6 +531,33 @@ mod tests {
         assert_eq!(settings.preferred["tidal"], "athena");
         assert_eq!(settings.options["athena/quality"], "cd");
         assert!(!settings.options.contains_key("lucida/quality"));
+    }
+
+    /// The app was closed after the renamed extension was installed, before the choices moved;
+    /// and an extension is there under both its names.
+    #[test]
+    fn a_rename_cut_short_is_finished_at_the_next_start() {
+        let work = tempfile::tempdir().unwrap();
+        let home = work.path().join("flacora");
+        installed_before(&home, "hera", "1.0.6");
+        installed_before(&home, "cyan-dl", "1.0.2");
+        installed_before(&home, "hermes", "1.0.10");
+        let paths = Paths { root: home.clone() };
+        let mut settings = Settings::default();
+        settings.preferred.insert("tidal".into(), "zarz".into());
+        settings
+            .options
+            .insert("cyan-dl/quality".into(), "cd".into());
+        store::save_settings(&paths, &settings).unwrap();
+
+        prepare(&setup(&home));
+
+        let mut found = versions(&home);
+        found.sort();
+        assert_eq!(found, [pair("hera", "1.0.6"), pair("hermes", "1.0.10")]);
+        let settings = store::load_settings(&paths);
+        assert_eq!(settings.preferred["tidal"], "hera");
+        assert_eq!(settings.options["hermes/quality"], "cd");
     }
 
     #[test]

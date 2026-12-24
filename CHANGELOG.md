@@ -14,14 +14,16 @@ numbers cover.
 
 ### Changed
 
+- The first scan of a music folder reads several files at once: 10,000 new songs in 9 seconds
+  instead of 47 on the test PC. Later scans, and each search, are faster too.
+- Flacora's extensions are installed several at once, and only the part made for your system.
+- While music plays, only the position is saved every few seconds, not the whole queue.
 - An update of RustMusic now updates Flacora's extensions as well: newer versions replace the
   installed ones and new extensions are added. One you removed stays removed, and one you updated
   yourself is never replaced by an older version.
 - The built-in extensions are the latest ones. Seven have a new name, and keep your choices:
   FlacDownloader is now Apollo, Rhythmax is Nereus, Cyan is Hermes, Lucida is Athena, DoubleDouble
   is Zeus, Monochrome is Poseidon and Zarz is Hera.
-
-## [0.1.1] - 2026-12-24
 
 ### Fixed
 
@@ -63,5 +65,4 @@ kept.
   audio over a small local HTTP API.
 
 [0.1.2]: https://github.com/LilVoxa/RustMusic/releases/tag/0.1.2
-[0.1.1]: https://github.com/LilVoxa/RustMusic/releases/tag/0.1.1
 [0.1.0]: https://github.com/LilVoxa/RustMusic/releases/tag/0.1.0

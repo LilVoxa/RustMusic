@@ -60,3 +60,11 @@ accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "81d3d06787
 sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "81d3d06787be1ad5633aeef729aa476c806b0b0d" }
 naga = { git = "https://github.com/anomalyco/rune", rev = "81d3d06787be1ad5633aeef729aa476c806b0b0d" }
 accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "81d3d06787be1ad5633aeef729aa476c806b0b0d" }
+
+# Development builds are optimised too, or the interface, the scan and the unpacking of extensions
+# are many times slower than what people get. Debug checks and line numbers stay.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

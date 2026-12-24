@@ -121,6 +121,11 @@ fn track_order(a: &Track, b: &Track) -> Ordering {
         .then_with(|| a.path.cmp(&b.path))
 }
 
+/// What names are sorted by: without case first, then as written.
+fn text_key(text: &str) -> (String, String) {
+    (comparable(text), text.to_owned())
+}
+
 fn build_album(key: &str, mut tracks: Vec<Arc<Track>>) -> Album {
     // `tracks` is in path order here, so the name comes from the first file by path.
     let name = tracks
@@ -176,11 +181,18 @@ pub fn build(mut tracks: Vec<Track>) -> Library {
             (key, album)
         })
         .collect();
-    albums.sort_by(|(_, a), (_, b)| {
-        by_text(&a.artist, &b.artist)
-            .then_with(|| by_text(&a.name, &b.name))
-            .then_with(|| a.id.cmp(&b.id))
+    albums.sort_by_cached_key(|(_, album)| {
+        (
+            text_key(&album.artist),
+            text_key(&album.name),
+            album.id.clone(),
+        )
     });
+    let album_places: HashMap<&str, usize> = albums
+        .iter()
+        .enumerate()
+        .map(|(place, (key, _))| (key.as_str(), place))
+        .collect();
 
     // Artists: track artists, and the album-artist tags of the albums. A `Various Artists`
     // derived for a compilation without tags is not one.
@@ -215,9 +227,15 @@ pub fn build(mut tracks: Vec<Track>) -> Library {
     let mut artists: Vec<Artist> = artists
         .into_iter()
         .map(|(key, entry)| {
-            let artist_albums: Vec<Arc<Album>> = albums
+            let mut places: Vec<usize> = entry
+                .album_keys
                 .iter()
-                .filter(|(album_key, _)| entry.album_keys.contains(album_key))
+                .filter_map(|key| album_places.get(key.as_str()).copied())
+                .collect();
+            places.sort_unstable();
+            let artist_albums: Vec<Arc<Album>> = places
+                .into_iter()
+                .filter_map(|place| albums.get(place))
                 .map(|(_, album)| Arc::clone(album))
                 .collect();
             Artist {
@@ -230,7 +248,7 @@ pub fn build(mut tracks: Vec<Track>) -> Library {
             }
         })
         .collect();
-    artists.sort_by(|a, b| by_text(&a.name, &b.name).then_with(|| a.id.cmp(&b.id)));
+    artists.sort_by_cached_key(|artist| (text_key(&artist.name), artist.id.clone()));
 
     Library {
         tracks,
@@ -248,7 +266,41 @@ pub struct SearchResult {
 }
 
 fn matches(field: Option<&str>, needle: &str) -> bool {
-    field.is_some_and(|text| comparable(text).contains(needle))
+    field.is_some_and(|text| {
+        if text.is_ascii() {
+            needle.is_ascii() && contains_plain(text.as_bytes(), needle.as_bytes())
+        } else {
+            comparable(text).contains(needle)
+        }
+    })
+}
+
+/// `comparable(text).contains(needle)` for ASCII text, without making a new string: a search
+/// asks this of every name in the library at each letter typed.
+fn contains_plain(text: &[u8], needle: &[u8]) -> bool {
+    // What `char::is_whitespace` says of ASCII; `u8::is_ascii_whitespace` leaves out one.
+    let space = |byte: u8| matches!(byte, b' ' | 0x09..=0x0d);
+    // The bytes of the comparable form from `start` on: lower case, runs of spaces as one.
+    let matches_from = |start: usize| {
+        let mut rest = text.iter().skip(start).copied().peekable();
+        needle.iter().all(|&wanted| {
+            let Some(byte) = rest.next() else {
+                return false;
+            };
+            if !space(byte) {
+                return byte.to_ascii_lowercase() == wanted;
+            }
+            while rest.next_if(|&next| space(next)).is_some() {}
+            // Spaces at the end are not part of the comparable form.
+            wanted == b' ' && rest.peek().is_some()
+        })
+    };
+    let Some(&first) = needle.first() else {
+        return true;
+    };
+    text.iter()
+        .enumerate()
+        .any(|(start, byte)| byte.to_ascii_lowercase() == first && matches_from(start))
 }
 
 impl Library {
@@ -292,6 +344,48 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_text_is_searched_like_any_other() {
+        let texts = [
+            "",
+            " ",
+            "Daft Punk",
+            "  Daft \t  Punk  ",
+            "a a b",
+            "aab",
+            "AC/DC\u{b}Live",
+            "x ",
+            " x",
+            "a  b  c",
+        ];
+        let needles = [
+            "daft",
+            "daft punk",
+            "t p",
+            "punk",
+            "punk x",
+            "a b",
+            "aab",
+            "ab",
+            "dc live",
+            "x",
+            "a b c",
+            "b c",
+            "c",
+        ];
+        for text in texts {
+            for needle in needles {
+                assert_eq!(
+                    matches(Some(text), needle),
+                    comparable(text).contains(needle),
+                    "{needle:?} in {text:?}"
+                );
+            }
+        }
+        assert!(!matches(Some("Echo"), "écho"));
+        assert!(matches(Some("ÉCHO  Park"), "écho park"));
+    }
     use crate::library::{FileInfo, track_from};
     use std::path::Path;
 

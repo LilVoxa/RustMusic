@@ -153,6 +153,8 @@ impl Job {
             }
         };
 
+        let parsed_before = self.tags.parse_count();
+        let mut in_file = 0;
         if let Some(cache_file) = &self.cache_file
             && self.tags.is_empty()
         {
@@ -173,6 +175,7 @@ impl Job {
                     files,
                 )));
             }
+            in_file = saved.len();
             self.tags.insert_entries(saved);
         }
         if self.cancelled() {
@@ -205,7 +208,14 @@ impl Job {
         if self.cancelled() {
             return;
         }
-        if let Some(cache_file) = &self.cache_file {
+        // Nothing read again and nothing gone: the file already says all this.
+        let unchanged = in_file > 0
+            && self.tags.parse_count() == parsed_before
+            && files.len() == in_file
+            && self.tags.len() == in_file;
+        if unchanged {
+            self.tags.clear();
+        } else if let Some(cache_file) = &self.cache_file {
             match library_cache::save(cache_file, &root, &self.tags.entries()) {
                 // The next scan finds them in the file.
                 Ok(()) => self.tags.clear(),

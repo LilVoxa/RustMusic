@@ -26,7 +26,7 @@ use crate::media::{self, MediaCommand, NowPlaying, SystemMediaControls};
 use crate::pages::track_cover_key;
 use crate::playback::{AudioOutput, Playback};
 use crate::queue::Rng;
-use crate::session::{SaveSchedule, SavedQueue};
+use crate::session::{self, Save, SaveSchedule, SavedQueue};
 use crate::settings::{AppPaths, Settings, Theme};
 use crate::sidebar::SearchFieldGeometry;
 use crate::tabs::{MAX_TABS, Tabs, View};
@@ -1193,8 +1193,8 @@ impl PlayerApp {
         }
     }
 
-    /// Saves the queue when it changed, when playback was paused or stopped, and every few
-    /// seconds while music plays; always with `now`.
+    /// Saves the queue when it changed and when playback was paused or stopped, and its position
+    /// every few seconds while music plays; always the whole queue with `now`.
     fn save_queue(&mut self, now: bool) {
         if !self.queue_restored {
             return;
@@ -1204,12 +1204,17 @@ impl PlayerApp {
             self.playback.status(),
             Instant::now(),
         );
-        if !(due || now) {
+        let Some(save) = (if now { Some(Save::Queue) } else { due }) else {
             return;
-        }
-        if let Some(path) = &self.paths.queue_file
-            && let Err(error) = SavedQueue::of(&self.playback).save(path)
-        {
+        };
+        let Some(path) = &self.paths.queue_file else {
+            return;
+        };
+        let saved = match save {
+            Save::Queue => SavedQueue::of(&self.playback).save(path),
+            Save::Position => session::save_position(path, &self.playback),
+        };
+        if let Err(error) = saved {
             log::warn!("cannot save the queue to {}: {error}", path.display());
         }
     }

@@ -1,15 +1,16 @@
 //! The queue kept between runs, in `queue.json` next to the settings: the tracks (by path), the
 //! play order, the current track and the position in it.
 //!
-//! It is saved when the track or the queue changes, when playback is paused or stopped, every
-//! few seconds while music plays, and when the window closes; it is written next to its final
-//! place and renamed, like the settings. At the next start it is restored, paused, when the
+//! It is saved when the track or the queue changes, when playback is paused or stopped, and when
+//! the window closes; it is written next to its final place and renamed, like the settings.
+//! Every few seconds while music plays, only the position is saved, in a small file of its own:
+//! a queue can hold thousands of tracks. At the next start it is restored, paused, when the
 //! first scan has finished: tracks that are no longer in the library are dropped, and when the
 //! current track is gone the tracks after it are kept with none of them current.
 
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::playback::{Playback, Status};
 use crate::settings::write_atomically;
 
-/// How often the queue is saved while music plays (for the position).
+/// How often the position is saved while music plays.
 pub const SAVE_EVERY: Duration = Duration::from_secs(5);
 
 /// The queue as written to `queue.json`.
@@ -34,6 +35,36 @@ pub struct SavedQueue {
     pub position: Option<usize>,
     /// The position in the current track, in milliseconds.
     pub elapsed_ms: u64,
+}
+
+/// The position in the current track, as written while music plays.
+#[derive(Debug, Serialize, Deserialize)]
+struct SavedPosition {
+    /// The path of the track it is a position in.
+    track: String,
+    elapsed_ms: u64,
+}
+
+/// The file of the position, next to the queue's.
+fn position_file(queue_file: &Path) -> PathBuf {
+    queue_file.with_extension("position.json")
+}
+
+/// Saves only the position in the current track; [`SavedQueue::load`] puts it in the queue.
+pub fn save_position(queue_file: &Path, playback: &Playback) -> io::Result<()> {
+    let Some(track) = playback.current() else {
+        return Ok(());
+    };
+    let position = SavedPosition {
+        track: track.path.clone(),
+        elapsed_ms: millis(playback.position()),
+    };
+    let text = serde_json::to_string(&position).map_err(io::Error::other)?;
+    write_atomically(&position_file(queue_file), text.as_bytes())
+}
+
+fn millis(time: Duration) -> u64 {
+    u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// A saved queue matched against the library, ready for [`Playback::restore`].
@@ -58,7 +89,7 @@ impl SavedQueue {
             tracks: items.iter().map(|track| track.path.clone()).collect(),
             order: order.to_vec(),
             position,
-            elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+            elapsed_ms: millis(elapsed),
         }
     }
 
@@ -73,15 +104,34 @@ impl SavedQueue {
                 return None;
             }
         };
-        serde_json::from_str(&text)
+        let mut queue: Self = serde_json::from_str(&text)
             .inspect_err(|error| log::warn!("damaged queue file {}: {error}", path.display()))
+            .ok()?;
+        // Newer than the queue: saving the queue removes it.
+        if let Some(position) = fs::read_to_string(position_file(path))
             .ok()
+            .and_then(|text| serde_json::from_str::<SavedPosition>(&text).ok())
+            && queue.current() == Some(position.track.as_str())
+        {
+            queue.elapsed_ms = position.elapsed_ms;
+        }
+        Some(queue)
+    }
+
+    /// The path of the current track.
+    fn current(&self) -> Option<&str> {
+        let index = *self.order.get(self.position?)?;
+        self.tracks.get(index).map(String::as_str)
     }
 
     /// Writes the file through a temporary file in the same folder.
     pub fn save(&self, path: &Path) -> io::Result<()> {
         let text = serde_json::to_string(self).map_err(io::Error::other)?;
-        write_atomically(path, text.as_bytes())
+        write_atomically(path, text.as_bytes())?;
+        match fs::remove_file(position_file(path)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
     }
 
     /// Matches the saved tracks with the library (`lookup` finds a track by path). Tracks that
@@ -168,8 +218,16 @@ impl SavedQueue {
     }
 }
 
-/// Decides when the queue is saved: when it changed, when playback changed between playing,
-/// paused and stopped, and every [`SAVE_EVERY`] while music plays.
+/// What to save now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Save {
+    Queue,
+    /// Only the position in the current track.
+    Position,
+}
+
+/// Decides when the queue is saved: when it changed and when playback changed between playing,
+/// paused and stopped; and its position every [`SAVE_EVERY`] while music plays.
 #[derive(Debug, Default)]
 pub struct SaveSchedule {
     last: Option<(u64, Status)>,
@@ -177,9 +235,9 @@ pub struct SaveSchedule {
 }
 
 impl SaveSchedule {
-    /// Whether to save now, given the queue's revision and the playback status. When it says
-    /// yes, it counts as saved.
-    pub fn due(&mut self, revision: u64, status: Status, now: Instant) -> bool {
+    /// What to save now, given the queue's revision and the playback status. What it answers
+    /// counts as saved.
+    pub fn due(&mut self, revision: u64, status: Status, now: Instant) -> Option<Save> {
         let changed = self.last != Some((revision, status));
         let periodic = status == Status::Playing
             && self
@@ -188,9 +246,11 @@ impl SaveSchedule {
         if changed || periodic {
             self.last = Some((revision, status));
             self.saved_at = Some(now);
-            true
+        }
+        if changed {
+            Some(Save::Queue)
         } else {
-            false
+            periodic.then_some(Save::Position)
         }
     }
 }
@@ -304,17 +364,48 @@ mod tests {
     fn the_queue_is_saved_on_changes_and_every_few_seconds_while_playing() {
         let start = Instant::now();
         let mut schedule = SaveSchedule::default();
-        assert!(schedule.due(1, Status::Stopped, start), "the first time");
-        assert!(!schedule.due(1, Status::Stopped, start + Duration::from_secs(60)));
-        assert!(schedule.due(2, Status::Stopped, start), "the queue changed");
-        assert!(schedule.due(2, Status::Playing, start), "started");
-        assert!(!schedule.due(2, Status::Playing, start + Duration::from_secs(2)));
-        assert!(schedule.due(2, Status::Playing, start + SAVE_EVERY));
-        assert!(
-            schedule.due(2, Status::Paused, start + SAVE_EVERY),
-            "paused"
+        let mut due = |revision, status, seconds| {
+            schedule.due(revision, status, start + Duration::from_secs(seconds))
+        };
+        let every = SAVE_EVERY.as_secs();
+        assert_eq!(due(1, Status::Stopped, 0), Some(Save::Queue), "first");
+        assert_eq!(due(1, Status::Stopped, 60), None);
+        assert_eq!(due(2, Status::Stopped, 0), Some(Save::Queue), "changed");
+        assert_eq!(due(2, Status::Playing, 0), Some(Save::Queue), "started");
+        assert_eq!(due(2, Status::Playing, 2), None);
+        assert_eq!(due(2, Status::Playing, every), Some(Save::Position));
+        assert_eq!(due(2, Status::Paused, every), Some(Save::Queue), "paused");
+        assert_eq!(due(2, Status::Paused, 600), None);
+        assert_eq!(due(3, Status::Paused, 600), Some(Save::Queue));
+    }
+
+    #[test]
+    fn the_position_saved_while_playing_is_used_for_its_track_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let queue = saved(&["a", "b"], &[1, 0], Some(0));
+        queue.save(&path).unwrap();
+        let write = |name: &str| {
+            let position = SavedPosition {
+                track: track(name).path,
+                elapsed_ms: 90_000,
+            };
+            fs::write(
+                position_file(&path),
+                serde_json::to_string(&position).unwrap(),
+            )
+            .unwrap();
+        };
+        write("b");
+        assert_eq!(SavedQueue::load(&path).unwrap().elapsed_ms, 90_000);
+        write("a");
+        assert_eq!(SavedQueue::load(&path).unwrap().elapsed_ms, 61_500);
+        write("b");
+        queue.save(&path).unwrap();
+        assert_eq!(
+            SavedQueue::load(&path).unwrap(),
+            queue,
+            "the queue is newer"
         );
-        assert!(!schedule.due(2, Status::Paused, start + Duration::from_secs(600)));
-        assert!(schedule.due(3, Status::Paused, start + Duration::from_secs(600)));
     }
 }

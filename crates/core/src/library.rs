@@ -7,8 +7,9 @@ use std::fs;
 use std::io::{self, ErrorKind};
 use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::thread;
 use std::time::SystemTime;
 
 use lofty::config::ParseOptions;
@@ -438,6 +439,9 @@ pub fn scan(root: &Path, cache: &TagCache) -> Result<Vec<ScannedFile>, AppError>
 /// Like [`scan`], and calls `progress(done, total)` once the folder has been walked (with
 /// `done` 0) and after each file has been read. When `progress` answers
 /// [`ControlFlow::Break`], the scan stops and returns the files read so far.
+///
+/// Several files are read at once: opening one takes far longer than parsing it (the disk, the
+/// network, the system's antivirus), most of all the first time.
 pub fn scan_with_progress<F>(
     root: &Path,
     cache: &TagCache,
@@ -448,31 +452,69 @@ where
 {
     let found = find_audio_files(root)?;
     let total = found.len();
-    let mut files = Vec::with_capacity(total);
     if progress(0, total).is_break() {
-        return Ok(files);
+        return Ok(Vec::new());
     }
-    for (index, (path, size, modified)) in found.into_iter().enumerate() {
-        let info = cache.read(&path, size, modified);
-        files.push(ScannedFile {
-            path,
-            size,
-            modified,
-            info,
-        });
-        if progress(index + 1, total).is_break() {
-            break;
+    let readers = thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(MAX_READERS)
+        .min(total);
+    let next = AtomicUsize::new(0);
+    let (sender, results) = mpsc::sync_channel(READ_AHEAD);
+    let mut read: Vec<Option<ScannedFile>> = Vec::new();
+    read.resize_with(total, || None);
+    thread::scope(|scope| {
+        for _ in 0..readers {
+            let (sender, next, found) = (sender.clone(), &next, &found);
+            scope.spawn(move || {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(path) = found.get(index) else {
+                        return;
+                    };
+                    // Nobody listens any more once the scan is stopped.
+                    if sender.send((index, scan_file(path, cache))).is_err() {
+                        return;
+                    }
+                }
+            });
         }
-    }
-    Ok(files)
+        drop(sender);
+        // Moved in, so that stopping early also stops the readers.
+        for (done, (index, file)) in results.into_iter().enumerate() {
+            if let Some(slot) = read.get_mut(index) {
+                *slot = file;
+            }
+            if progress(done + 1, total).is_break() {
+                break;
+            }
+        }
+    });
+    Ok(read.into_iter().flatten().collect())
 }
 
-/// A supported audio file found by a walk: its path, size and modification time.
-type FoundFile = (PathBuf, u64, Option<SystemTime>);
+/// Most files read at once by a scan.
+const MAX_READERS: usize = 8;
+/// Files read before the scan has taken note of them, at most.
+const READ_AHEAD: usize = 64;
 
-/// The supported audio files under `root` with their size and modification time, ordered by
-/// path.
-fn find_audio_files(root: &Path) -> Result<Vec<FoundFile>, AppError> {
+/// The information of one file found by a walk; `None` when it is gone or cannot be opened.
+fn scan_file(path: &Path, cache: &TagCache) -> Option<ScannedFile> {
+    // The same call as for single files, so both see the same modification time.
+    let metadata = fs::metadata(path)
+        .inspect_err(|error| log::warn!("skipping {}: {error}", path.display()))
+        .ok()?;
+    let (size, modified) = (metadata.len(), metadata.modified().ok());
+    Some(ScannedFile {
+        path: path.to_path_buf(),
+        size,
+        modified,
+        info: cache.read(path, size, modified),
+    })
+}
+
+/// The supported audio files under `root`, ordered by path.
+fn find_audio_files(root: &Path) -> Result<Vec<PathBuf>, AppError> {
     let mut files = Vec::new();
     let mut pending = vec![root.to_path_buf()];
     let mut first = true;
@@ -507,22 +549,14 @@ fn find_audio_files(root: &Path) -> Result<Vec<FoundFile>, AppError> {
             if file_type.is_dir() {
                 pending.push(path);
             } else if file_type.is_file() && is_supported_audio(&path) {
-                // The same call as for single files, so both see the same modification time.
-                let (size, modified) = match fs::metadata(&path) {
-                    Ok(metadata) => (metadata.len(), metadata.modified().ok()),
-                    Err(error) => {
-                        log::warn!("skipping {}: {error}", path.display());
-                        continue;
-                    }
-                };
-                files.push((path, size, modified));
+                files.push(path);
             } else {
                 log::debug!("ignoring {}", path.display());
             }
         }
     }
 
-    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files.sort();
     Ok(files)
 }
 

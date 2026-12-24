@@ -13,7 +13,7 @@ use reqwest::{
     header,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{Cursor, Read, Seek},
     path::{Path, PathBuf},
@@ -132,6 +132,15 @@ impl Installed {
     pub fn executable(&self) -> Option<PathBuf> {
         let relative = self.manifest.executable.get(extensions::platform())?;
         extensions::is_safe_relative_path(relative).then(|| self.dir.join(relative))
+    }
+
+    /// True when it was unpacked for another system: the data folder came from one, or the
+    /// app changed from an Intel to an Apple Silicon build.
+    pub fn is_for_another_system(&self) -> bool {
+        !self.executable().is_some_and(|program| program.is_file())
+            && self.manifest.executable.values().any(|relative| {
+                extensions::is_safe_relative_path(relative) && self.dir.join(relative).is_file()
+            })
     }
 }
 
@@ -763,24 +772,47 @@ pub fn install_file(
     package: &Path,
     can_replace: impl Fn(&str) -> bool,
 ) -> Result<Installed, String> {
-    with_lock(paths, || install_file_locked(paths, package, can_replace))
-}
-
-fn install_file_locked(
-    paths: &Paths,
-    package: &Path,
-    can_replace: impl Fn(&str) -> bool,
-) -> Result<Installed, String> {
     if !package.is_file() {
         return Err(format!("{} is not a file", package.display()));
     }
+    let file = File::open(package).map_err(|e| e.to_string())?;
+    let size = file.metadata().map_err(|e| e.to_string())?.len();
+    install_from(paths, file, size, can_replace)
+}
+
+/// Installs a package held in memory, as [`install_file`] does.
+pub fn install_bytes(
+    paths: &Paths,
+    package: &[u8],
+    can_replace: impl Fn(&str) -> bool,
+) -> Result<Installed, String> {
+    let size = package.len() as u64;
+    install_from(paths, Cursor::new(package), size, can_replace)
+}
+
+/// Unpacks without the lock, the slow part, so that several packages can be unpacked at once;
+/// then puts the extension in place under it.
+fn install_from(
+    paths: &Paths,
+    package: impl Read + Seek,
+    size: u64,
+    can_replace: impl Fn(&str) -> bool,
+) -> Result<Installed, String> {
     fs::create_dir_all(paths.extensions()).map_err(|e| e.to_string())?;
     // A dot in the folder name keeps load_installed from reading it as an extension.
     let staging = tempfile::Builder::new()
         .prefix(".import-")
         .tempdir_in(paths.extensions())
         .map_err(|e| e.to_string())?;
-    unpack(package, staging.path())?;
+    unpack(package, size, staging.path())?;
+    with_lock(paths, || place_staged(paths, staging, can_replace))
+}
+
+fn place_staged(
+    paths: &Paths,
+    staging: tempfile::TempDir,
+    can_replace: impl Fn(&str) -> bool,
+) -> Result<Installed, String> {
     let manifest_path = staging.path().join("extension.json");
     if !fs::symlink_metadata(&manifest_path).is_ok_and(|m| m.file_type().is_file()) {
         return Err("This package has no extension.json".to_string());
@@ -910,17 +942,23 @@ const FEXT_KEY: &[u8; 32] = b"Flacora extension package key v1";
 const FEXT_TAG_BYTES: u64 = 16;
 
 /// Unpacks an encrypted package or a legacy ZIP, applying the same extraction limits.
-fn unpack(archive: &Path, target: &Path) -> Result<(), String> {
-    unpack_with_limits(archive, target, MAX_PACKAGE_ENTRIES, MAX_PACKAGE_BYTES)
+fn unpack(package: impl Read + Seek, size: u64, target: &Path) -> Result<(), String> {
+    unpack_with_limits(
+        package,
+        size,
+        target,
+        MAX_PACKAGE_ENTRIES,
+        MAX_PACKAGE_BYTES,
+    )
 }
 
 fn unpack_with_limits(
-    archive: &Path,
+    mut file: impl Read + Seek,
+    size: u64,
     target: &Path,
     max_entries: usize,
     max_bytes: u64,
 ) -> Result<(), String> {
-    let mut file = File::open(archive).map_err(|e| e.to_string())?;
     let mut magic = [0; 4];
     file.read_exact(&mut magic).map_err(|e| match e.kind() {
         std::io::ErrorKind::UnexpectedEof => "This is not a Flacora extension package".to_owned(),
@@ -928,7 +966,7 @@ fn unpack_with_limits(
     })?;
     if &magic == b"FEXT" {
         return unpack_zip(
-            Cursor::new(decrypt_package(file, max_bytes)?),
+            Cursor::new(decrypt_package(file, size, max_bytes)?),
             target,
             max_entries,
             max_bytes,
@@ -938,7 +976,7 @@ fn unpack_with_limits(
     unpack_zip(file, target, max_entries, max_bytes)
 }
 
-fn decrypt_package(mut file: File, max_bytes: u64) -> Result<Vec<u8>, String> {
+fn decrypt_package(mut file: impl Read, size: u64, max_bytes: u64) -> Result<Vec<u8>, String> {
     let mut version = [0];
     let mut nonce = [0; 12];
     file.read_exact(&mut version)
@@ -949,11 +987,7 @@ fn decrypt_package(mut file: File, max_bytes: u64) -> Result<Vec<u8>, String> {
     file.read_exact(&mut nonce)
         .map_err(|e| format!("Could not read package nonce: {e}"))?;
     let header_len = (FEXT_HEADER.len() + nonce.len()) as u64;
-    let payload_len = file
-        .metadata()
-        .map_err(|e| e.to_string())?
-        .len()
-        .saturating_sub(header_len);
+    let payload_len = size.saturating_sub(header_len);
     if payload_len > max_bytes.saturating_add(FEXT_TAG_BYTES) {
         return Err("This package exceeds the maximum allowed size".to_owned());
     }
@@ -979,6 +1013,7 @@ fn unpack_zip(
     if zip.len() > max_entries {
         return Err("This package contains too many files".to_string());
     }
+    let foreign = foreign_programs(&mut zip);
     fs::create_dir_all(target).map_err(|e| format!("Unpacking failed: {e}"))?;
     let mut total_bytes = 0u64;
     for index in 0..zip.len() {
@@ -1002,6 +1037,9 @@ fn unpack_zip(
             _ => false,
         }) {
             return Err("This package contains an unsafe path".to_string());
+        }
+        if foreign.contains(entry.name()) {
+            continue;
         }
         let destination = target.join(&relative);
         if entry.is_dir() {
@@ -1035,6 +1073,32 @@ fn unpack_zip(
         }
     }
     Ok(())
+}
+
+/// The programs a package holds for other systems than this one: most of its size, and of no
+/// use here.
+fn foreign_programs(zip: &mut zip::ZipArchive<impl Read + Seek>) -> BTreeSet<String> {
+    const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+    let mut json = String::new();
+    let read = zip.by_name("extension.json").is_ok_and(|entry| {
+        entry
+            .take(MAX_MANIFEST_BYTES)
+            .read_to_string(&mut json)
+            .is_ok()
+    });
+    // A package without a valid manifest is refused once unpacked.
+    let Some(manifest) = read
+        .then(|| extensions::parse_manifest(&json).ok())
+        .flatten()
+    else {
+        return BTreeSet::new();
+    };
+    let own = manifest.executable.get(extensions::platform()).cloned();
+    manifest
+        .executable
+        .into_values()
+        .filter(|path| Some(path) != own.as_ref())
+        .collect()
 }
 
 fn is_safe_zip_component(part: &std::ffi::OsStr) -> bool {
