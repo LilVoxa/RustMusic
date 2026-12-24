@@ -178,12 +178,13 @@ dt { font-weight: 620; }
 dd { margin: 0; color: var(--weak); max-width: 66ch; }
 dd code { color: var(--text); }
 
-.small { display: grid; grid-template-columns: 1fr 1.25fr; gap: 24px clamp(28px, 6vw, 88px); align-items: start; }
-table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
-caption { caption-side: bottom; padding-top: 14px; text-align: left; color: var(--weak); font-size: .92rem; }
-th, td { padding: 14px 0; border-block: 1px solid var(--line); text-align: left; vertical-align: top; }
-th { font-weight: 400; color: var(--weak); padding-right: 20px; }
-td { font-weight: 620; text-align: right; white-space: nowrap; }
+/* Measured figures: the number first, what it says under it. */
+.figures { display: grid; grid-template-columns: 1.35fr 1fr 1fr; gap: 0 clamp(28px, 4vw, 56px); margin: 0 0 22px; }
+.figures > div { display: flex; flex-direction: column-reverse; justify-content: flex-end; gap: 8px; padding: 22px 0 30px; border-top: 1px solid var(--line); }
+.figures .headline { grid-row: span 2; }
+.figures dt { max-width: 30ch; font-weight: 400; color: var(--weak); }
+.figures dd { color: var(--text); font-size: clamp(2.3rem, 1.7rem + 2vw, 3.4rem); font-weight: 720; line-height: 1; letter-spacing: -.03em; white-space: nowrap; }
+.figures .headline dd { font-size: clamp(5rem, 3rem + 8vw, 10rem); letter-spacing: -.05em; }
 
 .files li { border-top: 1px solid var(--line); }
 .files li:last-child { border-bottom: 1px solid var(--line); }
@@ -210,7 +211,9 @@ footer { display: grid; gap: 8px; padding-bottom: 56px; color: var(--weak); font
   .wall img { border-radius: 12px; }
   /* The glass still lies over covers: it climbs over their last row. */
   .pane { width: auto; margin: -20vw var(--side) 0; }
-  .rows > div, .small { grid-template-columns: 1fr; }
+  .rows > div { grid-template-columns: 1fr; }
+  .figures { grid-template-columns: 1fr 1fr; }
+  .figures .headline { grid-column: span 2; grid-row: auto; }
   .rows > div { padding: 16px 0; }
 }
 @media (max-width: 420px) {

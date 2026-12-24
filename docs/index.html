@@ -31,6 +31,7 @@
     <a class="brand" href="#top"><img src="images/icon.webp" alt="" width="24" height="24">RustMusic</a>
     <a class="tab" href="#app">The app</a>
     <a class="tab" href="#features">Features</a>
+    <a class="tab" href="#speed">Speed</a>
     <a class="tab" href="#flacora">Flacora</a>
     <a class="tab" href="#download">Download</a>
   </nav>
@@ -98,20 +99,19 @@
   </dl>
 </section>
 
-<section class="small">
+<section id="speed">
   <div class="text">
-    <h2>Light on your computer</h2>
-    <p>Written in Rust. It draws only when something changes: about once a second while music plays.</p>
+    <h2>Your whole library, in seconds</h2>
+    <p>Written in Rust. Measured with 10,000 songs.</p>
   </div>
-  <table class="rows">
-    <caption>With 10,000 tracks, on a Windows 11 PC (Ryzen 5 3600, Radeon RX 6650 XT)</caption>
-    <tbody>
-      <tr><th scope="row">Memory for its own data</th><td>19 MB</td></tr>
-      <tr><th scope="row">Memory in all, graphics driver included</th><td>265 to 308 MB</td></tr>
-      <tr><th scope="row">Processor while playing</th><td>about 1% of one core</td></tr>
-      <tr><th scope="row">Processor while scrolling, at 75 frames a second</th><td>14% of one core</td></tr>
-    </tbody>
-  </table>
+  <dl class="figures">
+    <div class="headline"><dt>to read them all the first time. It reads eight at once; one by one took 47 seconds.</dt><dd>8 s</dd></div>
+    <div><dt>to check them all again at the next start</dt><dd>0.3 s</dd></div>
+    <div><dt>to search all of them</dt><dd>0.03 s</dd></div>
+    <div><dt>of one processor core while music plays</dt><dd>1%</dd></div>
+    <div><dt>of memory for the library itself</dt><dd>19 MB</dd></div>
+  </dl>
+  <p class="note">Windows 11, Ryzen 5 3600, Radeon RX 6650 XT, NVMe drive, small test files. With the window and the graphics driver, the app takes 265 to 308 MB of memory in all. Your numbers depend on your files and your computer.</p>
 </section>
 
 <section class="app" id="flacora">
