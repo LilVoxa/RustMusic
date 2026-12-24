@@ -1525,6 +1525,29 @@ fn play_next_with_an_empty_queue_plays_at_once() {
 }
 
 #[test]
+fn the_track_menu_shows_the_file_or_says_that_it_is_gone() {
+    use rustmusic_player::pages::SHOW_FILE;
+    let (_fixture, mut harness, _log) = loaded();
+    open_page(&mut harness, "Tracks");
+    // Without its file, so that the test opens no window of the system.
+    let tracks = &harness.state().library().unwrap().library.tracks;
+    let memo = tracks.iter().find(|track| track.title == "Voice Memo");
+    let path = PathBuf::from(&memo.unwrap().path);
+    std::fs::remove_file(&path).unwrap();
+    button(&harness, "More options for Voice Memo").click();
+    harness.run_ok();
+    button(&harness, SHOW_FILE).click();
+    harness.run_ok();
+    let notices = harness.state().notices();
+    assert!(
+        notices
+            .iter()
+            .any(|notice| notice.starts_with("File not found")),
+        "{notices:?}"
+    );
+}
+
+#[test]
 fn the_floating_player_seeks_mutes_and_opens_the_album() {
     let (_fixture, mut harness, log) = loaded();
     open_page(&mut harness, "Albums");

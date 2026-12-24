@@ -143,7 +143,8 @@ chmod +x RustMusic-<version>-linux-x64.AppImage
 - **The queue.** The queue button opens **Playing Next**. Drag rows to reorder them, remove
   one with its cross, or **Clear** everything after the current track.
 - **The track menu.** The three dots on any track (or a right click) offer **Play**,
-  **Play Next**, **Add to Queue**, **Go to Album** and **Go to Artist**.
+  **Play Next**, **Add to Queue**, **Go to Album**, **Go to Artist** and **Show in Explorer**
+  (**Show in Finder** on macOS).
 - **Shuffle and repeat.** Shuffle keeps the current track and mixes the rest. Repeat cycles
   through off, all and one.
 - **Search.** Type into the field at the top of the sidebar, or press Ctrl+F (Cmd+F on macOS)

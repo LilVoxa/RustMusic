@@ -245,7 +245,17 @@ enum TrackAction {
     AddToQueue,
     GoToAlbum(String),
     GoToArtist(String),
+    ShowFile,
 }
+
+/// The menu item that shows a track's file, under the name people know the program by.
+pub const SHOW_FILE: &str = if cfg!(windows) {
+    "Show in Explorer"
+} else if cfg!(target_os = "macos") {
+    "Show in Finder"
+} else {
+    "Show in Folder"
+};
 
 /// The items of a track's "more" menu. The album and artist items are only there when the
 /// track has them.
@@ -273,6 +283,10 @@ fn track_menu(ui: &mut Ui, album: Option<&str>, artist: Option<&str>) -> Option<
         && widgets::menu_item(ui, "Go to Artist").clicked()
     {
         action = Some(TrackAction::GoToArtist(artist.to_owned()));
+    }
+    widgets::menu_separator(ui);
+    if widgets::menu_item(ui, SHOW_FILE).clicked() {
+        action = Some(TrackAction::ShowFile);
     }
     action
 }
@@ -1181,6 +1195,11 @@ impl PlayerApp {
             TrackAction::AddToQueue => self.add_to_queue(Arc::clone(track)),
             TrackAction::GoToAlbum(id) => self.open(Page::Album(id)),
             TrackAction::GoToArtist(id) => self.open(Page::Artist(id)),
+            TrackAction::ShowFile => {
+                if let Err(message) = flacora::runner::reveal(Path::new(&track.path)) {
+                    self.notify(message);
+                }
+            }
         }
     }
 
