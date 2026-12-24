@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
-use flacora::extensions;
+use flacora::extensions::{self, Manifest};
 use flacora::output::{Folders, Layout};
 use flacora::store::{self, Paths, Settings};
 
@@ -210,23 +210,25 @@ fn install_bundled(paths: &Paths, bundled: BundledExtensions) {
 /// the next: the choices made for the former name go to the new one, and an extension
 /// installed under both names keeps the new one only.
 fn settle_renames(paths: &Paths) {
-    let installed: BTreeSet<String> = store::load_installed(paths)
+    let installed: Vec<Manifest> = store::load_installed(paths)
         .into_iter()
-        .map(|installed| installed.manifest.id)
+        .map(|installed| installed.manifest)
         .collect();
     let mut settings = store::load_settings(paths);
+    let chosen = settings.chosen_extensions();
     let mut renamed = false;
-    for id in &installed {
-        let Some(former) = extensions::former_id(id) else {
-            continue;
-        };
-        if installed.contains(former)
-            && let Err(error) = store::remove(paths, former)
+    for manifest in &installed {
+        for former in installed
+            .iter()
+            .filter(|other| manifest.replaces(&other.id))
         {
-            log::warn!("{error}");
-            continue;
+            if let Err(error) = store::remove(paths, &former.id) {
+                log::warn!("{error}");
+            }
         }
-        renamed |= settings.rename_extension(former, id);
+        for former in chosen.iter().filter(|id| manifest.replaces(id)) {
+            renamed |= settings.rename_extension(former, &manifest.id);
+        }
     }
     if renamed && let Err(error) = store::save_settings(paths, &settings) {
         log::warn!("cannot keep the choices made for renamed extensions: {error}");
@@ -558,6 +560,30 @@ mod tests {
         let settings = store::load_settings(&paths);
         assert_eq!(settings.preferred["tidal"], "hera");
         assert_eq!(settings.options["hermes/quality"], "cd");
+    }
+
+    /// A rename that this version has never heard of: the package itself says what it was.
+    #[test]
+    fn a_package_brings_its_former_names() {
+        let work = tempfile::tempdir().unwrap();
+        let home = work.path().join("flacora");
+        installed_before(&home, "old-name", "1.0.0");
+        installed_before(&home, "new-name", "1.0.1");
+        let file = home.join("extensions/new-name/extension.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        manifest["legacy_fingerprints"] =
+            serde_json::json!(["4128140abe217413eff46c01ec8f9a8c370131d1fab3c5742998594bd1b7a047"]);
+        fs::write(&file, manifest.to_string()).unwrap();
+        let paths = Paths { root: home.clone() };
+        let mut settings = Settings::default();
+        settings.preferred.insert("tidal".into(), "old-name".into());
+        store::save_settings(&paths, &settings).unwrap();
+
+        prepare(&setup(&home));
+
+        assert_eq!(versions(&home), [pair("new-name", "1.0.1")]);
+        assert_eq!(store::load_settings(&paths).preferred["tidal"], "new-name");
     }
 
     #[test]

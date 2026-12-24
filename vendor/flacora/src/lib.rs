@@ -15,6 +15,7 @@ pub mod runner;
 pub mod services;
 pub mod store;
 pub mod track_links;
+pub mod workflow;
 
 #[cfg(all(feature = "standalone", test))]
 mod app_tests {

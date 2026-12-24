@@ -11,6 +11,10 @@ numbers cover.
 ### Added
 
 - Flacora: five more extensions built in, Ares, Artemis, Demeter, Hades and Triton. There are now 27.
+- Flacora: a download looks after itself, as in Flacora 1.0.9. When an extension fails, the next one
+  that takes the same link is tried. When the network is gone or a site asks to wait, the download
+  waits and goes on. An extension that says nothing for 15 minutes is stopped.
+- Flacora: file names with the track number, and folders by track artist and album.
 
 ### Changed
 
@@ -18,6 +22,9 @@ numbers cover.
   instead of 47 on the test PC. Later scans, and each search, are faster too.
 - Flacora's extensions are installed several at once, and only the part made for your system.
 - While music plays, only the position is saved every few seconds, not the whole queue.
+- Flacora: a track that is already in the queue is not queued a second time, and long playlists are
+  listed up to 10,000 tracks instead of 1,000.
+- Flacora: an extension whose program was damaged on the way is refused.
 - An update of RustMusic now updates Flacora's extensions as well: newer versions replace the
   installed ones and new extensions are added. One you removed stays removed, and one you updated
   yourself is never replaced by an older version.

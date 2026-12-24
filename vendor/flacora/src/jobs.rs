@@ -10,12 +10,15 @@ use crate::{
     runner::{self, JobEvent, JobHandle},
     services::{self, Service},
     store::{Installed, Settings},
+    workflow::{self, Attempts, Failure},
 };
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
+
+const FOLDER_ERROR: &str = "Could not prepare the download folder";
 
 /// Log lines kept per job.
 const LOG_LIMIT: usize = 400;
@@ -43,14 +46,16 @@ pub struct Choice {
 pub struct Job {
     pub id: u64,
     pub url: String,
+    /// The link that was pasted or picked; `url` is another once a resolver found the track.
+    pub original_url: String,
     /// A downloaded FLAC passed to a lyrics or metadata extension.
     pub lookup_file: Option<PathBuf>,
     pub service: Option<&'static Service>,
     pub extension: Installed,
     /// Option choice per option of `extension`, fixed when the job was added or retried.
     pub picks: Vec<usize>,
-    /// The extension said that the track is not there in the quality picked.
-    pub quality_missing: bool,
+    /// What was tried since the user asked for it.
+    pub attempts: Attempts,
     pub output: PathBuf,
     pub layout: Layout,
     pub auto_tag: bool,
@@ -104,11 +109,12 @@ impl Job {
     ) -> Self {
         Self {
             id,
+            original_url: url.clone(),
             url,
             service,
             extension,
             picks,
-            quality_missing: false,
+            attempts: Attempts::default(),
             output: settings.output.clone(),
             layout: settings.layout,
             auto_tag: settings.auto_tag,
@@ -138,12 +144,9 @@ impl Job {
 
     /// Queues a download again with the next best quality when it failed because the track is
     /// not there in the one picked; false when that is not why, or nothing lower is left.
-    fn try_lower_quality(&mut self) -> bool {
-        let Status::Failed(error) = &self.status else {
-            return false;
-        };
+    pub(crate) fn try_lower_quality(&mut self, failure: &Failure) -> bool {
         let missing =
-            std::mem::take(&mut self.quality_missing) || protocol::is_about_quality(error);
+            failure.code == "quality_unavailable" || protocol::is_about_quality(&failure.message);
         if !missing || self.extension.manifest.kind != Kind::Downloader {
             return false;
         }
@@ -153,10 +156,16 @@ impl Job {
         self.log
             .push("Not there in this quality: trying the next best".to_owned());
         self.picks = picks;
+        self.queue_again();
+        true
+    }
+
+    /// Back in the queue, with what is known of the track but nothing of the last run.
+    pub(crate) fn queue_again(&mut self) {
         self.saved.clear();
+        self.fallback_saved.clear();
         self.quality = None;
         self.status = Status::Queued;
-        true
     }
 
     pub fn is_running(&self) -> bool {
@@ -236,6 +245,7 @@ pub fn validate_saved_files(
 
 /// Applies one output line to a running job; returns a cover URL to fetch.
 fn job_line(job: &mut Job, line: String) -> Option<String> {
+    job.attempts.heard_at = Some(Instant::now());
     match protocol::parse(&line) {
         Some(Event::Track {
             title,
@@ -267,9 +277,9 @@ fn job_line(job: &mut Job, line: String) -> Option<String> {
         }
         Some(Event::Links(links)) => job.links = links,
         Some(Event::Services(_)) => {}
-        Some(Event::Error { message, quality }) => {
-            job.quality_missing |= quality;
-            job.log.push(format!("Error: {message}"));
+        Some(Event::Error(failure)) => {
+            job.log.push(format!("Error: {}", failure.message));
+            job.attempts.failure = Some(failure);
         }
         None if line.starts_with(protocol::PREFIX) => {}
         None if job.extension.manifest.kind == Kind::Resolver
@@ -325,10 +335,15 @@ impl App {
         }
         let mut unsupported = Vec::new();
         let mut added = 0;
+        let mut repeated = 0;
         let batch_service = (links.len() > 1).then(|| self.batch_service()).flatten();
         for url in links {
             if crate::catalog::is_catalog_url(&url) {
                 self.warn("Open a catalog link on its own to choose tracks from it.");
+                continue;
+            }
+            if self.is_already_queued(&url) {
+                repeated += 1;
                 continue;
             }
             let host = extensions::url_host(&url).unwrap_or_default();
@@ -363,9 +378,16 @@ impl App {
             self.jobs.push(job);
             added += 1;
         }
-        if added > 0 {
+        if added + repeated > 0 {
             self.url.clear();
             self.batch_destination = None;
+        }
+        if repeated > 0 {
+            self.warn(if added + repeated == 1 {
+                "This track is already in the queue.".to_owned()
+            } else {
+                format!("Skipped {repeated} already in the queue.")
+            });
         }
         if !unsupported.is_empty() {
             unsupported.dedup();
@@ -470,6 +492,10 @@ impl App {
             self.warn("Invalid track link.");
             return;
         };
+        if self.is_already_queued(&url) {
+            self.warn("This track is already in the queue.");
+            return;
+        }
         let Some(extension) = self
             .selected_for(&host)
             .or_else(|| self.resolver_for(&host))
@@ -559,6 +585,7 @@ impl App {
             return;
         }
         let limit = self.settings.max_concurrent_jobs.clamp(1, 4);
+        let now = Instant::now();
         loop {
             let running = self.jobs.iter().filter(|j| j.is_running()).count();
             if running >= limit {
@@ -575,7 +602,7 @@ impl App {
                 });
             let mut next_index = None;
             for (index, job) in self.jobs.iter().enumerate() {
-                if job.status != Status::Queued {
+                if job.status != Status::Queued || !self.may_start(job, now) {
                     continue;
                 }
                 let id = &job.extension.manifest.id;
@@ -604,18 +631,22 @@ impl App {
                     Status::Failed(format!("{name} has no build for this computer"));
                 continue;
             };
-            // Re-align saved option picks with the live installed manifest (in case it updated before retry).
+            // The options picked when the job was added, found by name and value in the extension
+            // as it is now: an update may have moved them.
+            let job = &self.jobs[index];
+            let picked = |key: &str| {
+                let options = &job.extension.manifest.options;
+                let place = options.iter().position(|option| option.key == key)?;
+                let choice = options.get(place)?.choices.get(*job.picks.get(place)?)?;
+                Some(choice.value.as_str())
+            };
             let aligned_picks: Vec<usize> = live
                 .manifest
                 .options
                 .iter()
-                .enumerate()
-                .map(|(idx, option)| {
-                    self.jobs[index]
-                        .picks
-                        .get(idx)
-                        .copied()
-                        .filter(|&choice| choice < option.choices.len())
+                .map(|option| {
+                    picked(&option.key)
+                        .and_then(|value| option.choices.iter().position(|c| c.value == value))
                         .unwrap_or_else(|| self.pick_index(&live.manifest.id, option))
                 })
                 .collect();
@@ -640,6 +671,7 @@ impl App {
             let handle = JobHandle::detached();
             let job = &mut self.jobs[index];
             job.status = Status::Running;
+            job.attempts.begin(now);
             job.stage = Some("Starting".into());
             job.handle = Some(handle.clone());
             std::thread::spawn(move || {
@@ -649,9 +681,15 @@ impl App {
                         Err(error) => {
                             msg_send(Msg::Job(
                                 job_id,
-                                JobEvent::Exit(Err(format!(
-                                    "Could not prepare the download folder: {error}"
-                                ))),
+                                JobEvent::Line(format!(
+                                    "{}{{\"event\":\"error\",\"code\":\"{}\",\"message\":\"{FOLDER_ERROR}\"}}",
+                                    protocol::PREFIX,
+                                    workflow::FOLDER
+                                )),
+                            ));
+                            msg_send(Msg::Job(
+                                job_id,
+                                JobEvent::Exit(Err(format!("{FOLDER_ERROR}: {error}"))),
                             ));
                             return;
                         }
@@ -762,7 +800,14 @@ impl App {
                 } else {
                     job.fallback_saved.clear();
                 }
-                if job.try_lower_quality() {
+                if job.status == Status::Done
+                    && job.extension.manifest.kind == Kind::Downloader
+                    && job.saved.is_empty()
+                {
+                    job.status = Status::Failed("The extension did not report a saved file".into());
+                }
+                if matches!(job.status, Status::Failed(_)) {
+                    self.recover(index, Instant::now());
                     self.refresh_tools_if_missing();
                     self.pump();
                     self.pump_status_checks();
@@ -1050,7 +1095,8 @@ impl App {
                 .iter()
                 .map(|(service, _)| service.as_str())
                 .collect();
-            job.status = Status::Failed(if found.is_empty() {
+            let nowhere = found.is_empty();
+            job.status = Status::Failed(if nowhere {
                 format!("{resolver} found this track on no other service")
             } else {
                 format!(
@@ -1058,6 +1104,10 @@ impl App {
                     found.join(", ")
                 )
             });
+            if nowhere {
+                // Another resolver may know more.
+                self.recover(index, Instant::now());
+            }
             return;
         }
         job.choices = choices.into_iter().map(|(_, _, c)| c).collect();
@@ -1154,6 +1204,7 @@ impl App {
         job.picks = picks;
         job.extension = downloader;
         job.choices.clear();
+        job.attempts = Attempts::default();
         job.status = Status::Queued;
     }
 
@@ -1284,14 +1335,15 @@ impl App {
         if self.wait_for_import() {
             return;
         }
-        let Some(job) = self
+        let Some(index) = self
             .jobs
-            .iter_mut()
-            .find(|j| j.id == job_id && j.is_finished())
+            .iter()
+            .position(|j| j.id == job_id && j.is_finished())
         else {
             return;
         };
-        reset_job_for_retry(job);
+        reset_job_for_retry(&mut self.jobs[index]);
+        self.make_way(index, Instant::now());
         self.pump();
     }
 
@@ -1404,9 +1456,13 @@ impl App {
             return;
         }
         let mut retried = false;
-        for job in &mut self.jobs {
-            if matches!(job.status, Status::Failed(_) | Status::Cancelled) {
-                reset_job_for_retry(job);
+        for index in 0..self.jobs.len() {
+            if matches!(
+                self.jobs[index].status,
+                Status::Failed(_) | Status::Cancelled
+            ) {
+                reset_job_for_retry(&mut self.jobs[index]);
+                self.make_way(index, Instant::now());
                 retried = true;
             }
         }
@@ -1462,7 +1518,7 @@ fn reset_job_for_retry(job: &mut Job) {
     job.stage = None;
     job.finished = None;
     job.quality = None;
-    job.quality_missing = false;
+    job.attempts = Attempts::default();
     // Filled in from the settings, which may have changed since: the error may have asked for it.
     job.picks.clear();
     if job.lookup_file.is_none() {

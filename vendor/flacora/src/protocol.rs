@@ -3,6 +3,7 @@
 //! "error", ...}`; resolvers print `links` and status checks print `services`.
 //! Everything else an extension prints is plain log text.
 
+use crate::workflow::Failure;
 use crate::{extensions, services};
 use serde_json::Value;
 
@@ -26,11 +27,7 @@ pub enum Event {
     /// A status check's result: services that work right now.
     Services(Vec<String>),
     /// Why the run failed.
-    Error {
-        message: String,
-        /// The track exists, but not in the quality asked for.
-        quality: bool,
-    },
+    Error(Failure),
 }
 
 fn https_url(value: &str) -> Option<String> {
@@ -66,10 +63,11 @@ pub fn parse(line: &str) -> Option<Event> {
             let share = json["bytes"].as_u64()? as f64 / total as f64;
             Event::Progress(share.clamp(0.0, 1.0) as f32)
         }
-        "error" => Event::Error {
+        "error" => Event::Error(Failure {
+            code: non_empty("code").unwrap_or_else(|| "unknown".into()),
             message: non_empty("message")?,
-            quality: text("code") == "quality_unavailable",
-        },
+            retry_after: json["retry_after"].as_u64(),
+        }),
         "saved" => Event::Saved(non_empty("path")?),
         "links" => Event::Links(
             json["links"]
@@ -136,10 +134,7 @@ mod tests {
         let error = r#"@flacora {"event":"error","code":"rate_limited","message":"Wait"}"#;
         assert_eq!(
             parse(error),
-            Some(Event::Error {
-                message: "Wait".into(),
-                quality: false
-            })
+            Some(Event::Error(Failure::new("rate_limited", "Wait")))
         );
         assert_eq!(parse(r#"@flacora {"event":"error","message":""}"#), None);
     }

@@ -22,14 +22,16 @@ pub enum Filename {
     ArtistTitle,
     TitleArtist,
     Title,
+    NumberedArtistTitle,
 }
 
 impl Filename {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::ExtensionDefault,
         Self::ArtistTitle,
         Self::TitleArtist,
         Self::Title,
+        Self::NumberedArtistTitle,
     ];
 
     pub fn label(self) -> &'static str {
@@ -38,6 +40,7 @@ impl Filename {
             Self::ArtistTitle => "Artist - Title",
             Self::TitleArtist => "Title - Artist",
             Self::Title => "Title Only",
+            Self::NumberedArtistTitle => "01. Artist - Title",
         }
     }
 }
@@ -49,16 +52,23 @@ pub enum Folders {
     Single,
     Artist,
     ArtistAlbum,
+    TrackArtistAlbum,
 }
 
 impl Folders {
-    pub const ALL: [Self; 3] = [Self::Single, Self::Artist, Self::ArtistAlbum];
+    pub const ALL: [Self; 4] = [
+        Self::Single,
+        Self::Artist,
+        Self::ArtistAlbum,
+        Self::TrackArtistAlbum,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Single => "Single Folder",
             Self::Artist => "By Artist",
             Self::ArtistAlbum => "Artist / Album",
+            Self::TrackArtistAlbum => "Track Artist / Album",
         }
     }
 }
@@ -183,12 +193,21 @@ impl Layout {
             Filename::ArtistTitle => format!("{artist} - {title}"),
             Filename::TitleArtist => format!("{title} - {artist}"),
             Filename::Title => title.to_owned(),
+            Filename::NumberedArtistTitle => {
+                let number = tag("TRACKNUMBER")
+                    .and_then(|number| number.split('/').next()?.trim().parse::<u32>().ok())
+                    .filter(|number| *number > 0);
+                match number {
+                    Some(number) => format!("{number:02}. {artist} - {title}"),
+                    None => format!("{artist} - {title}"),
+                }
+            }
         };
 
         let (folder_cap, file_cap) = match self.folders {
             Folders::Single => (160, 160),
             Folders::Artist => (110, 140),
-            Folders::ArtistAlbum => (70, 100),
+            Folders::ArtistAlbum | Folders::TrackArtistAlbum => (70, 100),
         };
         let mut directory = std::path::absolute(output)?;
         let base = directory.canonicalize()?;
@@ -204,7 +223,10 @@ impl Layout {
                 &base,
             )?;
         }
-        if self.folders == Folders::ArtistAlbum {
+        if matches!(
+            self.folders,
+            Folders::ArtistAlbum | Folders::TrackArtistAlbum
+        ) {
             directory = subfolder(
                 &directory,
                 &component_capped(album, "Unknown Album", folder_cap),

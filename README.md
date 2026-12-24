@@ -190,14 +190,15 @@ paused where you left it.
 [Flacora](https://github.com/spotbye/Flacora) engine. Five tabs:
 
 - **Downloads.** Paste track or collection links and follow the queue: pause it, retry, cancel.
+  Each track comes in the best quality there is. When an extension fails, the next one is tried.
   A finished download plays in RustMusic at once.
 - **Catalog.** Search a service or paste a link. Show only tracks, albums, playlists or
   artists. Download a track, or a whole album or playlist, with one click.
 - **Library.** Everything you downloaded: play it, show it in its folder, inspect the file, add
   lyrics or metadata, export the list, download it again.
-- **Extensions.** RustMusic comes with all 27 of Flacora's extensions, and an
-  update of RustMusic updates them too. One you remove stays removed. Add others by dropping a `.fext` package on the window; more
-  are on [Rentry](https://rentry.org/flacora).
+- **Extensions.** RustMusic comes with all 27 of Flacora's extensions, and an update of
+  RustMusic updates them too. One you remove stays removed. Add others by dropping a `.fext`
+  package on the window; more are on [Rentry](https://rentry.org/flacora).
 - **Settings.** Where downloads go, how files and folders are named, which extension serves
   each service, and how many downloads run at once.
 

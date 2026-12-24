@@ -498,6 +498,7 @@ fn job_row_at(
     let stage;
     let (state, state_colour) = match &job.status {
         Status::Queued if app.queue_paused => ("Paused", palette.weak_text),
+        Status::Queued if app.is_waiting(job) => ("Trying again soon", palette.weak_text),
         Status::Queued => ("Queued", palette.weak_text),
         Status::Running => {
             let text = job.stage.as_deref().unwrap_or("Downloading…");

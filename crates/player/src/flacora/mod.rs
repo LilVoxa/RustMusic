@@ -382,6 +382,9 @@ impl FlacoraState {
             self.music_changed |= count_now > count || date_now > date;
         }
         self.prefer_best_quality();
+        if let Some(wait) = self.app.watch_jobs(now) {
+            ctx.request_repaint_after(wait);
+        }
         if let Some(title) = &self.collecting
             && collection_step(&mut self.app, title)
         {
@@ -627,7 +630,21 @@ fn collection_step(app: &mut App, title: &str) -> bool {
         return true;
     }
     let before = app.jobs.len();
-    for (address, name) in tracks {
+    let all = tracks.len();
+    // Said once below, not once for each track.
+    let new: Vec<(String, String)> = tracks
+        .into_iter()
+        .filter(|(address, _)| !app.is_already_queued(address))
+        .collect();
+    if new.is_empty() {
+        app.warn(format!(
+            "\u{201c}{title}\u{201d} is already in the queue ({all} {}).",
+            if all == 1 { "track" } else { "tracks" }
+        ));
+        app.catalog.back();
+        return true;
+    }
+    for (address, name) in new {
         app.quick_queue_catalog_track(address, name);
     }
     // When nothing could be queued, the engine's own warning says why.

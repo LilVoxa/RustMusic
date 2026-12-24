@@ -154,6 +154,7 @@ pub fn spawn_into(
         .envs(spec.env.iter().map(|(k, v)| (k, v)))
         // Ask for @flacora event lines (track, progress, saved files).
         .env("FLACORA_EVENTS", "1")
+        .env("FLACORA_VERSION", crate::extensions::SPOKEN_VERSION)
         .current_dir(&spec.cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

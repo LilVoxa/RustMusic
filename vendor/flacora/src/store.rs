@@ -317,6 +317,17 @@ pub fn save_settings(paths: &Paths, settings: &Settings) -> Result<(), String> {
 }
 
 impl Settings {
+    /// The extensions a choice was made for.
+    pub fn chosen_extensions(&self) -> std::collections::BTreeSet<String> {
+        let with_options = self.options.keys().filter_map(|key| key.split_once('/'));
+        self.preferred
+            .values()
+            .map(String::as_str)
+            .chain(with_options.map(|(id, _)| id))
+            .map(str::to_owned)
+            .collect()
+    }
+
     /// Moves the choices made for a renamed extension to its new id; true when there were any.
     pub fn rename_extension(&mut self, old: &str, new: &str) -> bool {
         let mut changed = false;
@@ -824,13 +835,19 @@ fn place_staged(
     if let Some(message) = manifest.tag_writer_update() {
         return Err(message);
     }
-    if let Some(new) = extensions::replacement(&manifest.id)
-        && paths.extension(new).join("extension.json").is_file()
-    {
-        return Err(format!("Use the installed {new} extension."));
+    let others: Vec<Manifest> = load_installed(paths)
+        .into_iter()
+        .map(|installed| installed.manifest)
+        .collect();
+    if let Some(new) = others.iter().find(|other| other.replaces(&manifest.id)) {
+        return Err(format!("Use the installed {} extension.", new.id));
     }
-    let alias = extensions::former_id(&manifest.id);
-    if !can_replace(&manifest.id) || alias.is_some_and(|legacy| !can_replace(legacy)) {
+    let former: Vec<String> = others
+        .into_iter()
+        .map(|other| other.id)
+        .filter(|id| manifest.replaces(id))
+        .collect();
+    if !can_replace(&manifest.id) || former.iter().any(|id| !can_replace(id)) {
         return Err(format!(
             "{} is in use. Try dropping the package again when it is idle.",
             manifest.name
@@ -860,6 +877,16 @@ fn place_staged(
             "The package is missing its executable ({relative})"
         ));
     }
+    if let Some(expected) = installed.manifest.sha256.get(relative) {
+        use sha2::{Digest, Sha256};
+        let program = fs::read(&staging_exe).map_err(|e| e.to_string())?;
+        if !format!("{:x}", Sha256::digest(&program)).eq_ignore_ascii_case(expected) {
+            return Err(format!(
+                "{} is damaged: its program is not the one its maker packed",
+                installed.manifest.name
+            ));
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -871,38 +898,38 @@ fn place_staged(
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let archived = if let Some(legacy) = alias {
-        let old = paths.extension(legacy);
-        if old.join("extension.json").is_file() {
-            let backup = paths
-                .extensions()
-                .join(format!(".superseded-{legacy}-{unique}"));
-            fs::rename(&old, &backup)
-                .map_err(|error| format!("Could not replace {legacy}: {error}"))?;
-            Some((old, backup))
-        } else {
-            None
+    // What it was called before goes aside, and comes back if the new one cannot take its place.
+    let mut aside: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut placed = Ok(());
+    for id in &former {
+        let old = paths.extension(id);
+        let backup = paths
+            .extensions()
+            .join(format!(".superseded-{id}-{unique}"));
+        placed =
+            fs::rename(&old, &backup).map_err(|error| format!("Could not replace {id}: {error}"));
+        if placed.is_err() {
+            break;
         }
-    } else {
-        None
-    };
-    if let Err(error) = replace_dir(staging.path(), &installed.dir) {
-        if let Some((old, backup)) = archived
-            && let Err(restore) = fs::rename(backup, old)
-        {
-            return Err(format!(
-                "{error}. Could not restore the previous extension: {restore}"
-            ));
+        aside.push((old, backup));
+    }
+    if let Err(error) = placed.and_then(|()| replace_dir(staging.path(), &installed.dir)) {
+        for (old, backup) in aside {
+            if let Err(restore) = fs::rename(backup, old) {
+                return Err(format!(
+                    "{error}. Could not restore the previous extension: {restore}"
+                ));
+            }
         }
         return Err(error);
     }
     let _ = staging.keep();
-    if let Some((_, backup)) = archived {
+    for (_, backup) in aside {
         let _ = fs::remove_dir_all(&backup);
     }
-    if let Some(legacy) = alias {
+    for id in &former {
         // What it kept (a session, a cache) goes on under the new name.
-        let (old, new) = (paths.data(legacy), paths.data(&installed.manifest.id));
+        let (old, new) = (paths.data(id), paths.data(&installed.manifest.id));
         if old.is_dir() && !new.exists() {
             let _ = fs::rename(old, new);
         }

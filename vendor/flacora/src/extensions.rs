@@ -15,6 +15,9 @@ use std::{collections::BTreeMap, path::Path};
 
 pub const MIN_TAG_WRITER_VERSION: Version = Version::new(1, 0, 1);
 
+/// The version of Flacora whose way of talking to extensions this one follows; told to them.
+pub const SPOKEN_VERSION: &str = "1.0.9";
+
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Choice {
     pub value: String,
@@ -127,6 +130,12 @@ pub struct Manifest {
     pub hosts: Vec<String>,
     /// Executable path inside the extension folder, per platform key.
     pub executable: BTreeMap<String, String>,
+    /// SHA-256 of the files in `executable`, by path.
+    #[serde(default)]
+    pub sha256: BTreeMap<String, String>,
+    /// SHA-256 of the ids it had before it was renamed.
+    #[serde(default)]
+    pub legacy_fingerprints: Vec<String>,
     pub args: Vec<String>,
     /// Runs catalog commands independently of a local FLAC lookup.
     #[serde(default)]
@@ -156,6 +165,22 @@ pub struct Manifest {
 }
 
 impl Manifest {
+    /// Whether `id` is this extension under a name it had before: from the package itself, or
+    /// from the names known here.
+    pub fn replaces(&self, id: &str) -> bool {
+        use sha2::{Digest, Sha256};
+        if id == self.id {
+            return false;
+        }
+        former_id(&self.id) == Some(id)
+            || (!self.legacy_fingerprints.is_empty() && {
+                let print = format!("{:x}", Sha256::digest(id.trim().to_ascii_lowercase()));
+                self.legacy_fingerprints
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(&print))
+            })
+    }
+
     pub fn supports_lookup(&self) -> bool {
         self.kind.is_lookup() && !self.catalog_only
     }

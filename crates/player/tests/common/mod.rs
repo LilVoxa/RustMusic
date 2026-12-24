@@ -24,11 +24,12 @@ pub fn job(
     flacora::jobs::Job {
         id,
         url: format!("https://tidal.com/browse/track/{id}"),
+        original_url: format!("https://tidal.com/browse/track/{id}"),
         lookup_file: None,
         service: flacora::services::detect("tidal.com"),
         extension: extension.clone(),
         picks: Vec::new(),
-        quality_missing: false,
+        attempts: Default::default(),
         output: PathBuf::new(),
         layout: flacora::output::Layout::default(),
         auto_tag: false,

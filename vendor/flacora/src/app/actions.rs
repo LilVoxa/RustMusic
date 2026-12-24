@@ -73,6 +73,14 @@ impl App {
         found
     }
 
+    /// Whether its status check says that it does not work right now.
+    pub(crate) fn is_offline(&self, id: &str) -> bool {
+        matches!(
+            self.extension_status.get(id),
+            Some(ExtensionStatus::Offline(_))
+        )
+    }
+
     /// Installed downloaders that accept links on `host`, best first. A downloader whose status
     /// check says the link's service is down right now is left out, and globally offline downloaders
     /// sort behind healthy or unchecked ones.
@@ -167,9 +175,14 @@ impl App {
     pub fn selected_for(&self, host: &str) -> Option<&Installed> {
         let candidates = self.candidates_for(host);
         let preferred = self.settings.preferred.get(&Self::service_key(host));
+        // One whose site asks to wait only when there is no other.
+        let now = std::time::Instant::now();
+        let ready = |i: &&&Installed| !self.is_cooling(&i.manifest.id, now);
         candidates
             .iter()
+            .filter(ready)
             .find(|i| Some(&i.manifest.id) == preferred)
+            .or(candidates.iter().find(ready))
             .or(candidates.first())
             .copied()
     }

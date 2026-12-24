@@ -194,6 +194,8 @@ pub struct App {
     pub installed: Vec<Installed>,
     pub removing: BTreeSet<String>,
     pub jobs: Vec<Job>,
+    /// Extensions whose site asked to wait, and until when.
+    pub(crate) cooling: BTreeMap<String, std::time::Instant>,
     pub next_job: u64,
     pub queue_paused: bool,
     pub queue_filter: QueueFilter,
@@ -275,6 +277,7 @@ impl Default for App {
             installed: Vec::new(),
             removing: BTreeSet::new(),
             jobs: Vec::new(),
+            cooling: BTreeMap::new(),
             next_job: 1,
             queue_paused: false,
             queue_filter: QueueFilter::All,
@@ -664,18 +667,26 @@ impl App {
 
     fn add_installed(&mut self, installed: Installed) {
         let id = installed.manifest.id.clone();
-        let alias = extensions::former_id(&id);
+        let former: Vec<String> = self
+            .installed
+            .iter()
+            .map(|other| other.manifest.id.clone())
+            .chain(extensions::former_id(&id).map(str::to_owned))
+            .filter(|other| installed.manifest.replaces(other))
+            .collect();
         self.installed
-            .retain(|i| i.manifest.id != id && alias != Some(i.manifest.id.as_str()));
-        if alias.is_some() && self.catalog.provider.as_deref() == alias {
+            .retain(|i| i.manifest.id != id && !former.contains(&i.manifest.id));
+        if let Some(provider) = &self.catalog.provider
+            && former.contains(provider)
+        {
             self.catalog.select_provider(id.clone());
         }
         self.installed.push(installed);
         self.installed
             .sort_by_key(|i| i.manifest.name.to_lowercase());
-        if let Some(alias) = alias {
-            self.forget_status(alias);
-            if self.settings.rename_extension(alias, &id) {
+        for old in &former {
+            self.forget_status(old);
+            if self.settings.rename_extension(old, &id) {
                 self.save_settings();
             }
         }
