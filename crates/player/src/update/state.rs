@@ -1,5 +1,5 @@
-//! The application's side of updates: the automatic check a few seconds after a normal start,
-//! Check now, what the settings and the notice show, and the request to restart.
+//! The application's side of updates: the automatic check a few seconds after a normal start
+//! and every few hours after that, Check now, what the settings and the notice show, and the request to restart.
 //!
 //! The check runs on its own thread and reports through a channel that
 //! [`crate::app::PlayerApp::tick`] reads, so its result also arrives while the window is
@@ -14,6 +14,10 @@ use crate::audio::Repaint;
 
 /// How long after the start the automatic check runs.
 pub const AUTOMATIC_CHECK_DELAY: Duration = Duration::from_secs(5);
+/// How long after a check the next automatic one runs, for a player that stays open for days.
+pub const NEXT_CHECK: Duration = Duration::from_secs(6 * 60 * 60);
+/// The same after GitHub could not be asked (no network yet when the computer started).
+pub const NEXT_TRY: Duration = Duration::from_secs(15 * 60);
 
 /// What the background check reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,7 +60,8 @@ pub struct Updates {
     /// Whether this run may go online for updates (the real program; never tests or the
     /// self-test).
     allowed: bool,
-    /// When the automatic check is due, until it has run (once per run).
+    /// When the next automatic check is due; none while one runs, or once a restart is waited
+    /// for.
     automatic_at: Option<Instant>,
     /// "Later" was pressed on the notice of an installed version.
     installed_notice_hidden: bool,
@@ -185,6 +190,12 @@ impl Updates {
                 UpdateEvent::Progress(progress) => self.status = UpdateStatus::Working(progress),
                 UpdateEvent::Finished(outcome) => {
                     log::info!("update: {}", outcome.report());
+                    let next = match &outcome {
+                        Outcome::Installed { .. } | Outcome::Replaced { .. } => None,
+                        Outcome::CouldNotCheck { .. } => Some(NEXT_TRY),
+                        _ => Some(NEXT_CHECK),
+                    };
+                    self.automatic_at = next.filter(|_| self.allowed).map(|wait| now + wait);
                     self.status = UpdateStatus::Done(outcome);
                 }
             }
@@ -193,11 +204,14 @@ impl Updates {
         if now < due {
             return Some(due - now);
         }
-        self.automatic_at = None;
         if automatic {
+            self.automatic_at = None;
             self.start(repaint);
+            return None;
         }
-        None
+        // Switched off: it may be switched on again later in this run.
+        self.automatic_at = Some(now + NEXT_CHECK);
+        Some(NEXT_CHECK)
     }
 
     /// Check now: the same check and install, on request, also with the setting off.
@@ -278,7 +292,7 @@ mod tests {
     }
 
     #[test]
-    fn the_automatic_check_waits_a_few_seconds_and_runs_once() {
+    fn the_automatic_check_waits_a_few_seconds() {
         let start = Instant::now();
         // Not allowed (tests, the self-test): never due, nothing started.
         let mut updates = Updates::new(false, start);
@@ -291,8 +305,8 @@ mod tests {
         updates.check_now(&no_repaint());
         assert_eq!(updates.status(), &UpdateStatus::NotChecked);
 
-        // Allowed, with the setting turned off in the meantime: due, but nothing starts, and
-        // it is not due again.
+        // Allowed, with the setting turned off in the meantime: due, but nothing starts until
+        // the next time.
         let mut updates = Updates::new(true, start);
         assert_eq!(
             updates.tick(start, true, &no_repaint()),
@@ -300,14 +314,43 @@ mod tests {
         );
         assert_eq!(
             updates.tick(start + AUTOMATIC_CHECK_DELAY, false, &no_repaint()),
-            None
+            Some(NEXT_CHECK)
         );
         assert_eq!(updates.status(), &UpdateStatus::NotChecked);
         assert_eq!(
             updates.tick(start + 2 * AUTOMATIC_CHECK_DELAY, true, &no_repaint()),
-            None
+            Some(NEXT_CHECK - AUTOMATIC_CHECK_DELAY)
         );
         assert_eq!(updates.status(), &UpdateStatus::NotChecked);
+    }
+
+    #[test]
+    fn a_player_that_stays_open_looks_again() {
+        let start = Instant::now();
+        let wait_after = |outcome: Outcome| {
+            let mut updates = Updates::new(true, start);
+            updates.automatic_at = None;
+            let finished = UpdateEvent::Finished(outcome);
+            updates.sender().send(finished).unwrap();
+            updates.tick(start, true, &no_repaint())
+        };
+        let current = Version::running();
+        let up_to_date = Outcome::UpToDate {
+            current,
+            latest: None,
+        };
+        assert_eq!(wait_after(up_to_date), Some(NEXT_CHECK));
+        let failed = Outcome::Failed {
+            version: Version::new(9, 9, 9),
+            error: "bad sum".to_owned(),
+        };
+        assert_eq!(wait_after(failed), Some(NEXT_CHECK));
+        let offline = Outcome::CouldNotCheck {
+            error: "offline".to_owned(),
+        };
+        assert_eq!(wait_after(offline), Some(NEXT_TRY));
+        // In place: only the restart is left.
+        assert_eq!(wait_after(installed()), None);
     }
 
     #[test]

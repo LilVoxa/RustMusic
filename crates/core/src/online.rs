@@ -30,7 +30,7 @@ use crate::text::{cache_key, contains_words, folded};
 pub const USER_AGENT: &str = concat!(
     "RustMusic/",
     env!("CARGO_PKG_VERSION"),
-    " ( https://github.com/notneedles/RustMusic )"
+    " ( https://github.com/LilVoxa/RustMusic )"
 );
 /// Time allowed to open a connection.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);

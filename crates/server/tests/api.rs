@@ -23,7 +23,7 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 const USER_AGENT: &str = concat!(
     "RustMusic/",
     env!("CARGO_PKG_VERSION"),
-    " ( https://github.com/notneedles/RustMusic )"
+    " ( https://github.com/LilVoxa/RustMusic )"
 );
 
 /// A 1×1 PNG image.

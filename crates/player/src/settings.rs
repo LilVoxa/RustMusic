@@ -50,7 +50,8 @@ pub struct Settings {
     pub repeat: RepeatMode,
     /// Whether the music folder is watched and scanned again by itself after changes.
     pub auto_scan: bool,
-    /// Whether a new version is looked for (and installed) a few seconds after each start.
+    /// Whether a new version is looked for (and installed) a few seconds after each start
+    /// and every few hours.
     pub auto_update: bool,
     /// Whether the Discord program on this computer is told what is playing (Rich Presence).
     pub discord_presence: bool,

@@ -14,8 +14,9 @@ use super::Version;
 
 /// Name of the staging folder, next to what is replaced.
 pub const STAGING_NAME: &str = ".rustmusic-update";
-/// A staging folder younger than this belongs to another copy of the player that is updating.
-pub const STALE_AFTER: Duration = Duration::from_secs(60 * 60);
+/// A staging folder younger than this belongs to another copy of the player that is updating:
+/// longer than the longest download may take.
+pub const STALE_AFTER: Duration = Duration::from_secs(3 * 60 * 60);
 /// Time the new program has to answer `--version`.
 pub const CHECK_TIME_LIMIT: Duration = Duration::from_secs(20);
 /// Most bytes read from the new program's answer.
@@ -426,8 +427,6 @@ pub fn clean_leftovers(item: &Path, now: SystemTime) -> Vec<PathBuf> {
 mod tests {
     use super::*;
 
-    const HOUR: Duration = Duration::from_secs(60 * 60);
-
     #[test]
     fn a_program_in_a_bundle_stands_for_the_bundle_on_macos() {
         let program = Path::new("/Applications/My Music.app/Contents/MacOS/rustmusic");
@@ -562,7 +561,7 @@ mod tests {
             Err(NoStaging::Busy)
         ));
         assert!(matches!(
-            prepare_staging(dir.path(), SystemTime::now() + HOUR / 2),
+            prepare_staging(dir.path(), SystemTime::now() + STALE_AFTER / 2),
             Err(NoStaging::Busy)
         ));
         assert!(staging.path().join("download").exists());
@@ -578,7 +577,7 @@ mod tests {
         let path = dir.path().join(STAGING_NAME);
         fs::create_dir(&path).unwrap();
         fs::write(path.join("stale"), b"x").unwrap();
-        let later = SystemTime::now() + 2 * HOUR;
+        let later = SystemTime::now() + 2 * STALE_AFTER;
         let staging = prepare_staging(dir.path(), later).unwrap();
         assert_eq!(staging.path(), path);
         assert!(!path.join("stale").exists());
@@ -603,14 +602,14 @@ mod tests {
         assert!(staging.exists());
         assert!(program.exists());
         // An old one is removed.
-        let removed = clean_leftovers(&program, SystemTime::now() + 2 * HOUR);
+        let removed = clean_leftovers(&program, SystemTime::now() + 2 * STALE_AFTER);
         assert_eq!(removed, std::slice::from_ref(&staging));
         assert!(!staging.exists());
         // Nothing left: nothing to do.
         assert!(clean_leftovers(&program, SystemTime::now()).is_empty());
         // Other files next to the program are never touched.
         fs::write(dir.path().join("rustmusic-server"), b"server").unwrap();
-        clean_leftovers(&program, SystemTime::now() + 2 * HOUR);
+        clean_leftovers(&program, SystemTime::now() + 2 * STALE_AFTER);
         assert!(dir.path().join("rustmusic-server").exists());
     }
 

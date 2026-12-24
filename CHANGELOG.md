@@ -6,13 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html); the README says what the
 numbers cover.
 
-## [1.0.0] - 2026-12-22
+## [0.1.0] - 2026-12-24
 
 The first version of RustMusic: a desktop music player for the music files you already have, for
 Windows, macOS and Linux.
 
 The project started again at this number. **Players numbered 3.x to 6.x do not update themselves
-to 1.0.0**, because they take it for an older version: download it once by hand (see the README),
+to 0.1.0**, because they take it for an older version: download it once by hand (see the README),
 and it updates itself from then on. The settings, the queue, the covers and Flacora's data are
 kept.
 
@@ -39,4 +39,4 @@ kept.
 - **The server.** `rustmusic --server` serves a folder's tracks, albums, artists, covers and
   audio over a small local HTTP API.
 
-[1.0.0]: https://github.com/notneedles/RustMusic/releases/tag/1.0.0
+[0.1.0]: https://github.com/LilVoxa/RustMusic/releases/tag/0.1.0

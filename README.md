@@ -55,12 +55,12 @@ The albums in the screenshots are generated sample data.
 | Linux, x64 (Intel or AMD)        | `RustMusic-<version>-linux-x64.AppImage`   |
 | Linux, arm64                     | `RustMusic-<version>-linux-arm64.AppImage` |
 
-Get them on the [releases page](https://github.com/notneedles/RustMusic/releases/latest). Each
+Get them on the [releases page](https://github.com/LilVoxa/RustMusic/releases/latest). Each
 file is the whole program: nothing to unpack, nothing to install. GitHub shows the SHA-256
 checksum of each file.
 
-**Already have a RustMusic numbered 3.x to 6.x?** The project started again at 1.0.0. Those
-players take 1.0.0 for an older version and do not update themselves to it: download the latest
+**Already have a RustMusic numbered 3.x to 6.x?** The project started again at 0.1.0. Those
+players take 0.1.0 for an older version and do not update themselves to it: download the latest
 version by hand once, and it updates itself from then on. Your settings, queue and covers are
 kept.
 
@@ -245,8 +245,8 @@ nothing about your computer. No key, no account.
 
 ## Updates
 
-A few seconds after it starts, RustMusic asks GitHub for the latest release. If there is a
-newer one, it downloads it, checks it, and puts it in place. Nothing restarts by itself: a
+A few seconds after it starts, and every six hours while it stays open, RustMusic asks GitHub
+for the latest release. If there is a newer one, it downloads it, checks it, and puts it in place. Nothing restarts by itself: a
 small notice offers **Restart now** or **Later**.
 
 - **What is contacted.** Only GitHub, with the program's name and version, as for any visit.
@@ -328,7 +328,7 @@ RustMusic.app/Contents/MacOS/rustmusic --server        # macOS
 .\RustMusic-<version>-windows-x64.exe --server         # Windows
 ```
 
-It logs `RustMusic 1.0.0 listening on http://127.0.0.1:8080` and runs until you stop it. No
+It logs `RustMusic 0.1.0 listening on http://127.0.0.1:8080` and runs until you stop it. No
 setting is required. Then:
 
 ```sh
@@ -343,7 +343,7 @@ and `/stream` (the audio file).
 | Route          | Parameters                           | Answer                                                         |
 | -------------- | ------------------------------------ | -------------------------------------------------------------- |
 | `/`            | none                                 | A welcome message and the version.                             |
-| `/health`      | none                                 | `{"status": "ok", "version": "1.0.0", "online": true}`         |
+| `/health`      | none                                 | `{"status": "ok", "version": "0.1.0", "online": true}`         |
 | `/tracks`      | `path`: folder                       | The folder's tracks, and the files that could not be read.     |
 | `/albums`      | `path`: folder                       | The same, grouped by album.                                    |
 | `/artists`     | `path`: folder                       | The same, grouped by artist.                                   |
@@ -435,7 +435,7 @@ You need Rust 1.100 or later ([rustup](https://rustup.rs)). On Linux, the player
 ALSA development files and `pkg-config` (`sudo apt install libasound2-dev pkg-config`).
 
 ```sh
-git clone https://github.com/notneedles/RustMusic.git
+git clone https://github.com/LilVoxa/RustMusic.git
 cd RustMusic
 cargo build --release --locked --workspace
 ./target/release/rustmusic            # the player
@@ -484,7 +484,7 @@ cargo run -p rustmusic --example measure --features measure-hooks -- target/meas
 
 On GitHub, `ci.yml` runs the checks and tests on every push. `release.yml` builds, tests and
 checks the five release files, each on its own system. Pushing a tag that is exactly the
-workspace version (for example `1.0.0`) publishes the release, with that version's section of
+workspace version (for example `0.1.0`) publishes the release, with that version's section of
 `CHANGELOG.md` as its notes.
 
 ### Version numbers
@@ -499,6 +499,9 @@ release contains.
 - **Minor:** something is added, and everything that worked before still does. A large feature is
   a minor version too.
 - **Patch:** fixes and small visual corrections only.
+
+Before 1.0.0, a minor version may also change or remove something in that list; the changelog
+says so.
 
 The look of the player and the Rust code of the crates (which are not published) are not part of
 the promise.

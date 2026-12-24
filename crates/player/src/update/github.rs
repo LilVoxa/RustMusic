@@ -26,7 +26,7 @@ pub const REPOSITORY_ID: u64 = 1_484_461_827;
 /// GitHub's API.
 pub const DEFAULT_API: &str = "https://api.github.com";
 /// The page of the latest release, opened in the browser when the player cannot install it.
-pub const RELEASES_PAGE: &str = "https://github.com/notneedles/RustMusic/releases/latest";
+pub const RELEASES_PAGE: &str = "https://github.com/LilVoxa/RustMusic/releases/latest";
 /// The version of GitHub's REST API the answers are read in.
 pub const API_VERSION: &str = "2022-11-28";
 /// Largest release description accepted.
@@ -39,8 +39,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// Time allowed for the release description.
 const SMALL_TIMEOUT: Duration = Duration::from_secs(30);
-/// Time allowed for the whole release file.
-const PACKAGE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// Time allowed for the whole release file: some 300 MB, also over a slow connection. One that
+/// stops answering is given up long before, after [`READ_TIMEOUT`].
+const PACKAGE_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 /// Most redirects followed (the download of an asset is one redirect to GitHub's file host).
 const MAX_REDIRECTS: usize = 5;
 
@@ -482,7 +483,7 @@ mod tests {
     #[test]
     fn the_release_description_of_github_is_understood() {
         let json = r#"{
-            "url": "https://api.github.com/repos/notneedles/RustMusic/releases/1",
+            "url": "https://api.github.com/repos/LilVoxa/RustMusic/releases/1",
             "tag_name": "5.5.0", "name": "5.5.0", "draft": false, "prerelease": false,
             "assets": [{
                 "id": 123, "name": "RustMusic-5.5.0-windows-x64.exe", "size": 333,

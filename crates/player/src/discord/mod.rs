@@ -33,7 +33,7 @@ pub const APPLICATION_ID: &str = "1578867972728946688";
 /// The logo's web address, shown when the album's cover is not known: the 1024-pixel logo in
 /// the repository, at this version's tag.
 pub const LOGO_URL: &str = concat!(
-    "https://raw.githubusercontent.com/notneedles/RustMusic/",
+    "https://raw.githubusercontent.com/LilVoxa/RustMusic/",
     env!("CARGO_PKG_VERSION"),
     "/assets/icon-1024.png"
 );
@@ -438,7 +438,7 @@ mod tests {
     #[test]
     fn the_application_id_and_the_logo_are_fixed() {
         assert_eq!(APPLICATION_ID, "1578867972728946688");
-        assert!(LOGO_URL.starts_with("https://raw.githubusercontent.com/notneedles/RustMusic/"));
+        assert!(LOGO_URL.starts_with("https://raw.githubusercontent.com/LilVoxa/RustMusic/"));
         assert!(LOGO_URL.ends_with(&format!(
             "/{}/assets/icon-1024.png",
             env!("CARGO_PKG_VERSION")

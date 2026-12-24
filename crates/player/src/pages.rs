@@ -1684,8 +1684,9 @@ impl PlayerApp {
                 ui.add(
                     egui::Label::new(
                         RichText::new(
-                            "A few seconds after it starts, RustMusic asks GitHub for a new \
-                             version and installs it for the next start.",
+                            "A few seconds after it starts, and every few hours after that, \
+                             RustMusic asks GitHub for a new version and installs it for the \
+                             next start.",
                         )
                         .size(13.0)
                         .color(palette.weak_text),
@@ -1805,8 +1806,8 @@ impl PlayerApp {
                         .font(font(Weight::Semibold, 14.5)),
                 );
                 ui.hyperlink_to(
-                    "github.com/notneedles/RustMusic",
-                    "https://github.com/notneedles/RustMusic",
+                    "github.com/LilVoxa/RustMusic",
+                    "https://github.com/LilVoxa/RustMusic",
                 );
                 for text in [
                     "Album information and covers found online come from MusicBrainz and the Cover \
