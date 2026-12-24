@@ -14,7 +14,7 @@ ditto "$app" "$content/RustMusic.app"
 ln -s /Applications "$content/Applications"
 rm -f "$output"
 # hdiutil now and then fails with "Resource busy" while the system still looks at the new
-# files (it stopped the release of 6.2.0 on an Intel Mac): a moment later the same command
+# files (it stopped a release on an Intel Mac): a moment later the same command
 # works, so it is tried a few times.
 for attempt in 1 2 3 4 5; do
   if hdiutil create -volname RustMusic -srcfolder "$content" -fs HFS+ -format UDZO -ov "$output"; then

@@ -4,7 +4,7 @@
 # header and list an empty folder.
 #
 # Usage: smoke-test-server.sh <program> <expected version> [arguments...]
-# for example `smoke-test-server.sh target/debug/rustmusic 5.5.0 --server`, or a
+# for example `smoke-test-server.sh target/debug/rustmusic 1.0.0 --server`, or a
 # rustmusic-server program without arguments.
 set -euo pipefail
 

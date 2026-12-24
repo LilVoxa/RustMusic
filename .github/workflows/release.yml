@@ -1,6 +1,6 @@
 name: Release
 
-# A pushed tag that is a plain version number (for example 5.5.0) builds, tests and publishes
+# A pushed tag that is a plain version number (for example 1.0.0) builds, tests and publishes
 # the release: one file per system and nothing else.
 #
 #   RustMusic-<version>-windows-x64.exe       the program
@@ -621,9 +621,9 @@ jobs:
 
   # The update against the real GitHub: a player built with the test hooks, told that it is
   # 0.0.1, updates a copy of itself to the latest published release, through the release
-  # found by the repository's number and the redirect to GitHub's file host. Until a release
-  # with single files exists (5.5.0), the latest release has no file for these builds: the
-  # job then ends green with a notice. The publishing job does not wait for it, so a network
+  # found by the repository's number and the redirect to GitHub's file host. Until the first
+  # release is published, there is nothing to update to: the job then ends green with a
+  # notice. The publishing job does not wait for it, so a network
   # hiccup here cannot hold up a release.
   update-from-github:
     name: update from GitHub (${{ matrix.system }})
@@ -646,7 +646,15 @@ jobs:
           GH_REPO: ${{ github.repository }}
           SYSTEM: ${{ matrix.system }}
         run: |
-          release=$(gh release view --json tagName,assets)
+          if ! release=$(gh release view --json tagName,assets 2> "$RUNNER_TEMP/gh-error.txt"); then
+            cat "$RUNNER_TEMP/gh-error.txt"
+            if grep -qi 'release not found' "$RUNNER_TEMP/gh-error.txt"; then
+              echo "::notice::No release is published yet: there is nothing to update from."
+              echo "found=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            exit 1
+          fi
           latest=$(jq -r .tagName <<< "$release")
           case "$SYSTEM" in
             windows-*) extension=exe ;;
@@ -658,7 +666,7 @@ jobs:
           if jq -e --arg file "$file" 'any(.assets[]; .name == $file)' <<< "$release" > /dev/null; then
             echo "found=true" >> "$GITHUB_OUTPUT"
           else
-            echo "::notice::The latest release, $latest, has no $file: there is nothing to update from yet on $SYSTEM (single files start with 5.5.0)."
+            echo "::notice::The latest release, $latest, has no $file: there is nothing to update from yet on $SYSTEM."
             echo "found=false" >> "$GITHUB_OUTPUT"
           fi
           echo "latest=$latest" >> "$GITHUB_OUTPUT"
@@ -812,5 +820,6 @@ jobs:
           if gh release view "$TAG" > /dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
           else
-            gh release create "$TAG" dist/* --verify-tag --title "$TAG" --notes-file notes/release-notes.md
+            # --latest: the player installs whatever GitHub calls the latest release.
+            gh release create "$TAG" dist/* --verify-tag --latest --title "$TAG" --notes-file notes/release-notes.md
           fi

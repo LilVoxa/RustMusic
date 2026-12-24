@@ -18,9 +18,8 @@ case "$name" in
     ;;
 esac
 
-# At most 500 MB: the players from 6.1.1 on refuse to download a file larger than 512 MiB, so
-# a larger release could not be installed by their updater. (The players up to 6.1.0 stop at
-# 200 MiB: they cannot install the releases from 6.2.0 on, and are deprecated.)
+# At most 500 MB: the player refuses to download a file larger than 512 MiB, so a larger
+# release could not be installed by its updater.
 size=$(wc -c < "$file" | tr -d ' ')
 echo "$name: $size bytes"
 if [ "$size" -lt 3000000 ] || [ "$size" -gt 500000000 ]; then

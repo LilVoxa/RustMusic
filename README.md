@@ -8,6 +8,11 @@ RustMusic is a desktop music player for the music files you already have. Choose
 your albums, artists and tracks are there, ready to play. No account. No subscription. It works
 offline.
 
+See it on its website: **[lilvoxa.github.io/RustMusic](https://lilvoxa.github.io/RustMusic/)**
+
+- **It looks the part.** Panes of liquid glass float over your covers and take on the colour
+  of the music. It stays light: about 20 MB for 10,000 tracks, besides what the graphics
+  driver takes.
 - **It finds your music.** Point it at a folder. It reads everything inside and keeps up as
   files change.
 - **It gets new music.** [Flacora](#flacora), a lossless downloader, is built in, with its
@@ -19,7 +24,7 @@ offline.
 - **It can serve.** The same program runs a small local HTTP server:
   [`rustmusic --server`](#the-server).
 
-![The home page of RustMusic in the dark theme: the albums added last, the newest tracks and the floating player](docs/screenshots/home.png)
+![The home page of RustMusic in the dark theme: glass panes over the page, the albums played and added last, and the floating player](docs/screenshots/home.png)
 
 The albums in the screenshots are generated sample data.
 
@@ -54,10 +59,10 @@ Get them on the [releases page](https://github.com/notneedles/RustMusic/releases
 file is the whole program: nothing to unpack, nothing to install. GitHub shows the SHA-256
 checksum of each file.
 
-**Use 6.2.0 or later.** Every earlier version is deprecated. Versions up to 6.1.0 cannot update
-themselves to it (they say the new version "could not be installed", or is "not yet for this
-system"): download the latest version by hand once, and it updates itself from then on. Your
-settings, queue and covers are kept.
+**Already have a RustMusic numbered 3.x to 6.x?** The project started again at 1.0.0. Those
+players take 1.0.0 for an older version and do not update themselves to it: download the latest
+version by hand once, and it updates itself from then on. Your settings, queue and covers are
+kept.
 
 ## Open it the first time
 
@@ -117,9 +122,12 @@ chmod +x RustMusic-<version>-linux-x64.AppImage
 - **It keeps up.** Add, change or remove files, and the library follows a few seconds later,
   without interrupting what plays. Folders that cannot be watched (network shares, very large
   libraries on Linux) are checked every 10 minutes instead. **Rescan** in Settings checks now.
-- **Home** shows what you added last: albums, tracks and artists. Under **Library** are
-  **Recently Added**, **Artists**, **Albums** and **Tracks**, a table you can sort by any
-  column.
+- **Home** shows what you played and added last, the tracks you play most, and your artists.
+  Under **Library** are **Recently Added**, **Artists**, **Albums** and **Tracks**, a table
+  you can sort by any column.
+- **Tabs.** The **+** in the title bar opens another tab. A middle click (or Ctrl and a click,
+  Cmd on macOS) opens an album or an artist in a tab behind. Each tab keeps its page and its
+  way back. Up to 12, until you close the window.
 - **Albums and artists come from your tags.** A track without an album tag is in no album, but
   still in Tracks and on its artist's page. "Recently added" follows the files' modification
   times.
@@ -138,8 +146,8 @@ chmod +x RustMusic-<version>-linux-x64.AppImage
   **Play Next**, **Add to Queue**, **Go to Album** and **Go to Artist**.
 - **Shuffle and repeat.** Shuffle keeps the current track and mixes the rest. Repeat cycles
   through off, all and one.
-- **Search.** Click **Search** or press Ctrl+F (Cmd+F on macOS) and type. Any part of a title
-  or a name matches, and case is ignored.
+- **Search.** Type into the field at the top of the sidebar, or press Ctrl+F (Cmd+F on macOS)
+  first. Any part of a title or a name matches, and case is ignored.
 
 ![The search page with results for "night": an album and the matching tracks](docs/screenshots/search.png)
 
@@ -149,7 +157,11 @@ chmod +x RustMusic-<version>-linux-x64.AppImage
 | ----------------------- | --------------------------------------------------- |
 | Space                   | Play or pause                                       |
 | Enter                   | Play the selected track                             |
-| Ctrl+F (Cmd+F on macOS) | Open search                                         |
+| Left, Right             | Move the volume or the position, once it is focused |
+| Ctrl+F (Cmd+F on macOS) | Search                                              |
+| Ctrl+T (Cmd+T on macOS) | Open a tab                                          |
+| Ctrl+W (Cmd+W on macOS) | Close the tab                                       |
+| Ctrl+Tab                | The next tab (with Shift, the one before)           |
 | Escape                  | Close the open menu, or go back                     |
 | Mouse back button       | Go back                                             |
 
@@ -165,8 +177,10 @@ window is hidden, and the system's media panel shows the track with its cover:
 ### Settings
 
 **Settings**, at the bottom of the sidebar, holds the music folder, the online extras, updates,
-Discord, the theme (dark or light) and the credits. RustMusic remembers your settings, the
-window's size and place, and the queue: at the next start the track you were on is there,
+Discord, the theme (dark or light), the play history and the credits. **Reduce transparency**
+paints solid panes instead of glass, for a calmer look or an older graphics card (RustMusic also
+uses less glass by itself when the card does not keep up). RustMusic remembers your settings,
+the window's size and place, and the queue: at the next start the track you were on is there,
 paused where you left it.
 
 ## Flacora
@@ -274,11 +288,14 @@ the title, the artist and the time played. It is on by default.
 
 | | Windows | macOS | Linux |
 | --- | --- | --- | --- |
-| Settings, queue, window | `%APPDATA%\RustMusic\config\` | `~/Library/Application Support/RustMusic/` | `~/.config/rustmusic/` |
+| Settings, queue, play history, window | `%APPDATA%\RustMusic\config\` | `~/Library/Application Support/RustMusic/` | `~/.config/rustmusic/` |
 | Library cache and covers found online | `%LOCALAPPDATA%\RustMusic\cache\` | `~/Library/Caches/RustMusic/` | `~/.cache/rustmusic/` |
 | Flacora's extensions, settings and history | `%LOCALAPPDATA%\RustMusic\data\flacora\` | `~/Library/Application Support/RustMusic/flacora/` | `~/.local/share/rustmusic/flacora/` |
 
-The settings are in `settings.json`, the queue in `queue.json` and the window in `window.ron`.
+The settings are in `settings.json`, the queue in `queue.json`, the play history in
+`history.json` and the window in `window.ron`. The play history (how often and when last each
+track was heard for 30 seconds, or for half of a short one) never leaves your computer, and
+**Clear play history** in Settings empties it.
 On Linux, `$XDG_CONFIG_HOME` and `$XDG_CACHE_HOME` replace `~/.config` and `~/.cache` when they
 are set. The cache can be deleted at any time: it is rebuilt. A damaged settings or queue file
 is ignored, and RustMusic starts with the defaults.
@@ -294,6 +311,8 @@ is ignored, and RustMusic starts with the defaults.
   [build one yourself](#build-from-source); it only reports new versions.
 - On Linux under Wayland, the window's position is not restored, and the window may show a
   generic icon.
+- The glass needs a graphics card that Vulkan, DirectX 12 or Metal can use. Without one, the
+  panes are solid.
 - The programs are not notarized: Windows and macOS warn on the first start.
 
 ## The server
@@ -309,7 +328,7 @@ RustMusic.app/Contents/MacOS/rustmusic --server        # macOS
 .\RustMusic-<version>-windows-x64.exe --server         # Windows
 ```
 
-It logs `RustMusic 6.3.0 listening on http://127.0.0.1:8080` and runs until you stop it. No
+It logs `RustMusic 1.0.0 listening on http://127.0.0.1:8080` and runs until you stop it. No
 setting is required. Then:
 
 ```sh
@@ -324,7 +343,7 @@ and `/stream` (the audio file).
 | Route          | Parameters                           | Answer                                                         |
 | -------------- | ------------------------------------ | -------------------------------------------------------------- |
 | `/`            | none                                 | A welcome message and the version.                             |
-| `/health`      | none                                 | `{"status": "ok", "version": "6.3.0", "online": true}`         |
+| `/health`      | none                                 | `{"status": "ok", "version": "1.0.0", "online": true}`         |
 | `/tracks`      | `path`: folder                       | The folder's tracks, and the files that could not be read.     |
 | `/albums`      | `path`: folder                       | The same, grouped by album.                                    |
 | `/artists`     | `path`: folder                       | The same, grouped by artist.                                   |
@@ -428,8 +447,10 @@ cargo build --release --locked --workspace
 | --------------- | ------------------ | ----------------------------------------------------------------- |
 | `crates/core`   | `rustmusic-core`   | Scanning, tags, albums and artists, covers, the online lookups.   |
 | `crates/server` | `rustmusic-server` | The HTTP server.                                                  |
-| `crates/player` | `rustmusic`        | The player, written with [egui](https://github.com/emilk/egui) and [rodio](https://github.com/RustAudio/rodio). |
+| `crates/player` | `rustmusic`        | The player, written with [egui](https://github.com/emilk/egui), [liquid-rust](https://crates.io/crates/liquid-rust) and [rodio](https://github.com/RustAudio/rodio). |
 | `vendor/flacora` | `flacora`         | Flacora's engine, with its own licence.                           |
+
+`docs` is the website, plain HTML that GitHub Pages serves as it is.
 
 ## Development
 
@@ -454,10 +475,33 @@ cargo test --locked -p rustmusic --test screenshots -- --ignored --nocapture
 `cargo run -p rustmusic -- --self-test` opens the real window on a small generated library,
 visits the pages and exits with status 0 when everything worked.
 
+The memory, processor and graphics use of the real window can be measured scene by scene, on a
+generated library of any size. The same program took the pictures of this page:
+
+```sh
+cargo run -p rustmusic --example measure --features measure-hooks -- target/measure 10000 8 home playing
+```
+
 On GitHub, `ci.yml` runs the checks and tests on every push. `release.yml` builds, tests and
 checks the five release files, each on its own system. Pushing a tag that is exactly the
-workspace version (for example `6.3.0`) publishes the release, with that version's section of
+workspace version (for example `1.0.0`) publishes the release, with that version's section of
 `CHANGELOG.md` as its notes.
+
+### Version numbers
+
+RustMusic follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). What the numbers
+promise covers the server's routes, parameters and JSON answers, the command-line options and
+their exit statuses, the environment variables, the settings and data files, and the programs a
+release contains.
+
+- **Major:** something in that list is removed, renamed or changed so that what worked before
+  stops working.
+- **Minor:** something is added, and everything that worked before still does. A large feature is
+  a minor version too.
+- **Patch:** fixes and small visual corrections only.
+
+The look of the player and the Rust code of the crates (which are not published) are not part of
+the promise.
 
 ## Licence and credits
 
@@ -467,6 +511,8 @@ RustMusic is released under the [MIT License](LICENSE).
   the SIL Open Font License 1.1 (`assets/fonts/Inter-LICENSE.txt`).
 - The download center is [Flacora](https://github.com/spotbye/Flacora), by the Flacora project
   contributors, under the MIT License (`assets/Flacora-LICENSE.txt`).
+- The glass is drawn by [liquid-rust](https://crates.io/crates/liquid-rust), by al1h3n, under
+  the MIT License (`assets/liquid-rust-LICENSE.txt`).
 - Album information and covers found online come from [MusicBrainz](https://musicbrainz.org)
   and the [Cover Art Archive](https://coverartarchive.org). MusicBrainz's data is published
   under open licences; cover images belong to their owners.
