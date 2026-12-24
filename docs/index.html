@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RustMusic: a desktop player for the music you already have</title>
+<meta name="description" content="RustMusic plays the music files on your computer, on Windows, macOS and Linux. No account, no subscription, and it works offline.">
+<meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#0a0a0c" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<link rel="canonical" href="https://lilvoxa.github.io/RustMusic/">
+<meta property="og:type" content="website">
+<meta property="og:title" content="RustMusic">
+<meta property="og:description" content="Your music, on your computer. Nothing in the way.">
+<meta property="og:url" content="https://lilvoxa.github.io/RustMusic/">
+<meta property="og:image" content="https://lilvoxa.github.io/RustMusic/images/social.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="The home page of RustMusic: album covers behind panes of glass">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="images/favicon.png" sizes="48x48">
+<link rel="apple-touch-icon" href="images/icon-180.png">
+<link rel="preload" href="fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to the content</a>
+
+<header class="bar">
+  <nav class="capsule glass" aria-label="This page">
+    <a class="brand" href="#top"><img src="images/icon.webp" alt="" width="24" height="24">RustMusic</a>
+    <a class="tab" href="#app">The app</a>
+    <a class="tab" href="#features">Features</a>
+    <a class="tab" href="#flacora">Flacora</a>
+    <a class="tab" href="#download">Download</a>
+  </nav>
+  <a class="capsule glass source" href="https://github.com/LilVoxa/RustMusic">GitHub</a>
+</header>
+
+<main id="main">
+<section class="hero" id="top">
+  <fieldset class="wall">
+    <legend class="unseen">Colour of the page, from an album cover</legend>
+    <label><input type="radio" name="cover" value="330"><img src="covers/midnight-avenue.webp" alt="Midnight Avenue, pink" width="480" height="480"></label>
+    <label><input type="radio" name="cover" value="260"><img src="covers/tokyo-night.webp" alt="東京の夜, violet" width="480" height="480"></label>
+    <label><input type="radio" name="cover" value="140"><img src="covers/seoul-spring.webp" alt="서울의 봄, green" width="480" height="480"></label>
+    <label><input type="radio" name="cover" value="225"><img src="covers/blue-monday.webp" alt="Blue Monday Sessions, blue" width="480" height="480"></label>
+    <label><input type="radio" name="cover" value="15" checked><img src="covers/golden-hour.webp" alt="Golden Hour, orange" width="480" height="480"></label>
+    <label><input type="radio" name="cover" value="190"><img src="covers/northern-lights.webp" alt="Northern Lights, turquoise" width="480" height="480"></label>
+    <label><input type="radio" name="cover" value="35"><img src="covers/paper-boats.webp" alt="Paper Boats, amber" width="480" height="480"></label>
+    <label><input type="radio" name="cover" value="200"><img src="covers/greek-summer.webp" alt="Ελληνικό Καλοκαίρι, sky blue" width="480" height="480"></label>
+    <label><input type="radio" name="cover" value="290"><img src="covers/electric-garden.webp" alt="Electric Garden, purple" width="480" height="480"></label>
+    <label><input type="radio" name="cover" value="28"><img src="covers/desert-bloom.webp" alt="Desert Bloom, copper" width="480" height="480"></label>
+    <label><input type="radio" name="cover" value="175"><img src="covers/songs-from-the-sea.webp" alt="שירים מהים, sea green" width="480" height="480"></label>
+    <label><input type="radio" name="cover" value="210"><img src="covers/siberian-wind.webp" alt="Сибирский ветер, steel blue" width="480" height="480"></label>
+  </fieldset>
+  <div class="pane glass">
+    <h1>Your music, on your computer. Nothing in the way.</h1>
+    <p class="lead">RustMusic is a desktop player for the music files you already have. No account, no subscription, and it works offline.</p>
+    <p class="actions">
+      <a class="button accent" href="#download">Download</a>
+      <a class="button" href="#app">See the app</a>
+    </p>
+    <p class="hint">Click a cover: the glass takes its colour, as it does in the app.</p>
+  </div>
+</section>
+
+<section class="app" id="app">
+  <div class="text">
+    <h2>Glass over your covers</h2>
+    <p>The sidebar, the player and the menus float over the page, and take on the colour of what plays. In a dark and a light theme, with tabs in the title bar.</p>
+  </div>
+  <div class="views" role="group" aria-label="Which screen to show" hidden>
+    <button type="button" aria-pressed="true" data-view="home">Home</button>
+    <button type="button" aria-pressed="false" data-view="album">Album</button>
+    <button type="button" aria-pressed="false" data-view="search">Search</button>
+    <button type="button" aria-pressed="false" data-view="tracks">Tracks</button>
+  </div>
+  <figure>
+    <picture>
+      <source id="light" srcset="images/home-light.webp" media="(prefers-color-scheme: light)">
+      <img id="view" src="images/home.webp" width="1728" height="1080" alt="Home: the albums played last, then the albums added last, with the player floating over the covers">
+    </picture>
+    <figcaption>The albums in these pictures are made-up samples.</figcaption>
+  </figure>
+</section>
+
+<section id="features">
+  <div class="text"><h2>What it does</h2></div>
+  <dl class="rows">
+    <div><dt>Finds your music</dt><dd>Point it at a folder. It reads everything inside, groups it by album and artist from your tags, and keeps up as files change.</dd></div>
+    <div><dt>Remembers what you play</dt><dd>Home shows what you played and added last, and the tracks you play most. The counts stay on your computer.</dd></div>
+    <div><dt>Keeps your place</dt><dd>Open an album in its own tab. Reorder the queue by dragging. The next start brings back the queue, paused where you left it.</dd></div>
+    <div><dt>Fits your system</dt><dd>Media keys work when the window is hidden, and the system’s media panel shows the track with its cover. Your Discord profile can show it too.</dd></div>
+    <div><dt>Plays the usual formats</dt><dd>MP3, FLAC, WAV, AIFF, Ogg Vorbis, AAC and ALAC, with nothing else to install. Opus, WavPack, Monkey’s Audio and Musepack files are listed, but do not play yet.</dd></div>
+    <div><dt>Keeps to itself</dt><dd>Apart from Flacora, it goes online only for missing covers (MusicBrainz and the Cover Art Archive) and new versions (GitHub). Looking up covers and updating by itself can each be switched off.</dd></div>
+    <div><dt>Runs as a server too</dt><dd><code>rustmusic --server</code> gives your own scripts a small local HTTP API for the same folder.</dd></div>
+  </dl>
+</section>
+
+<section class="small">
+  <div class="text">
+    <h2>Light on your computer</h2>
+    <p>Written in Rust. It draws only when something changes: about once a second while music plays.</p>
+  </div>
+  <table class="rows">
+    <caption>With 10,000 tracks, on a Windows 11 PC (Ryzen 5 3600, Radeon RX 6650 XT)</caption>
+    <tbody>
+      <tr><th scope="row">Memory for its own data</th><td>19 MB</td></tr>
+      <tr><th scope="row">Memory in all, graphics driver included</th><td>265 to 308 MB</td></tr>
+      <tr><th scope="row">Processor while playing</th><td>about 1% of one core</td></tr>
+      <tr><th scope="row">Processor while scrolling, at 75 frames a second</th><td>14% of one core</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section class="app" id="flacora">
+  <div class="text">
+    <h2>Flacora, for new music</h2>
+    <p>A lossless downloader lives in the sidebar, with its 22 extensions built in. Paste a link or search a catalog. What you download lands in your music folder, sorted by artist and album, and plays at once.</p>
+    <p class="note">Flacora only downloads what your extensions and their services permit. Keep to the services’ terms and to copyright law.</p>
+  </div>
+  <figure>
+    <img src="images/flacora.webp" width="1728" height="1080" loading="lazy" alt="Flacora’s catalog inside RustMusic: a search for “night” with two tracks selected">
+  </figure>
+</section>
+
+<section id="download">
+  <div class="text">
+    <h2>Download</h2>
+    <p id="release">One file per system. Nothing to unpack, nothing to install. The files are on the <a href="https://github.com/LilVoxa/RustMusic/releases">releases page</a>.</p>
+  </div>
+  <ul class="rows files">
+    <li><a data-file="windows-x64.exe" href="https://github.com/LilVoxa/RustMusic/releases"><b>Windows</b><span>10 or 11, x64</span></a></li>
+    <li><a data-file="macos-arm64.dmg" href="https://github.com/LilVoxa/RustMusic/releases"><b>macOS, Apple Silicon</b><span>macOS 11 or later</span></a></li>
+    <li><a data-file="macos-x64.dmg" href="https://github.com/LilVoxa/RustMusic/releases"><b>macOS, Intel</b><span>macOS 11 or later</span></a></li>
+    <li><a data-file="linux-x64.AppImage" href="https://github.com/LilVoxa/RustMusic/releases"><b>Linux, x64</b><span>AppImage, glibc 2.35 or newer</span></a></li>
+    <li><a data-file="linux-arm64.AppImage" href="https://github.com/LilVoxa/RustMusic/releases"><b>Linux, arm64</b><span>AppImage, glibc 2.35 or newer</span></a></li>
+  </ul>
+  <p class="note">The programs are not signed with a paid certificate, so Windows and macOS warn you once. The README says <a href="https://github.com/LilVoxa/RustMusic#open-it-the-first-time">how to open them the first time</a>.</p>
+  <h3 id="source">Or build it yourself</h3>
+  <p>With Rust 1.100 or later. On Linux, also the ALSA development files and <code>pkg-config</code>.</p>
+  <pre tabindex="0"><code>git clone https://github.com/LilVoxa/RustMusic.git
+cd RustMusic
+cargo build --release --locked --workspace
+./target/release/rustmusic</code></pre>
+</section>
+</main>
+
+<footer>
+  <p>RustMusic is free and open source, under the <a href="https://github.com/LilVoxa/RustMusic/blob/main/LICENSE">MIT License</a>.</p>
+  <p>Made with <a href="https://github.com/emilk/egui">egui</a>, <a href="https://crates.io/crates/liquid-rust">liquid-rust</a>, <a href="https://github.com/RustAudio/rodio">rodio</a>, <a href="https://github.com/spotbye/Flacora">Flacora</a> and the <a href="https://rsms.me/inter/">Inter</a> typeface (<a href="fonts/Inter-LICENSE.txt">licence</a>).</p>
+</footer>
+<script src="script.js" defer></script>
+</body>
+</html>

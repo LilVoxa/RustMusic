@@ -1,0 +1,223 @@
+/* The colours, the radii and the typeface are those of the app (crates/player/src/theme.rs). */
+@font-face {
+  font-family: Inter;
+  src: url(fonts/inter.woff2) format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+/* Registered, so that a change of cover fades instead of jumping. */
+@property --glow { syntax: "<color>"; inherits: true; initial-value: #45200f; }
+@property --glow-far { syntax: "<color>"; inherits: true; initial-value: #2a1c3c; }
+
+:root {
+  --h: 15;
+  --glow: hsl(var(--h) 62% 25%);
+  --glow-far: hsl(calc(var(--h) - 40) 45% 17%);
+  --ground: #0a0a0c;
+  --text: #f5f5f7;
+  --weak: #adadb5;
+  --line: rgb(255 255 255 / .1);
+  --control: rgb(255 255 255 / .11);
+  --hover: rgb(255 255 255 / .07);
+  --glass: rgb(20 19 23 / .62);
+  --glint: rgb(255 255 255 / .16);
+  --shade: rgb(0 0 0 / .45);
+  --accent: #dc1f3a;
+  --accent-text: #ff7082;
+  --panel: 22px;
+  --card: 16px;
+  --row: 10px;
+  --side: clamp(18px, 4.5vw, 64px);
+  color-scheme: dark light;
+  transition: --glow .7s, --glow-far .7s;
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    --glow: hsl(var(--h) 85% 88%);
+    --glow-far: hsl(calc(var(--h) - 40) 70% 94%);
+    --ground: #fff;
+    --text: #1d1d1f;
+    --weak: #4c4c52;
+    --line: rgb(0 0 0 / .11);
+    --control: rgb(0 0 0 / .06);
+    --hover: rgb(0 0 0 / .05);
+    --glass: rgb(255 255 255 / .74);
+    --glint: rgb(255 255 255 / .8);
+    --shade: rgb(0 0 0 / .16);
+    --accent: #d0213a;
+    --accent-text: #be1a30;
+  }
+}
+
+*, ::before, ::after { box-sizing: border-box; }
+html { scroll-padding-top: 76px; scroll-behavior: smooth; -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--ground);
+  color: var(--text);
+  font: 400 17px/1.55 Inter, system-ui, sans-serif;
+  overflow-x: clip;
+}
+/* The light behind the page. */
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  background:
+    radial-gradient(90% 80% at 0% 0%, var(--glow), transparent 70%),
+    radial-gradient(80% 70% at 100% 100%, var(--glow-far), transparent 70%);
+}
+img { display: block; max-width: 100%; height: auto; }
+a { color: var(--accent-text); text-underline-offset: .18em; }
+:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 3px; border-radius: 6px; }
+code, pre { font-family: ui-monospace, "Cascadia Code", Consolas, Menlo, monospace; font-size: .9em; font-variant-ligatures: none; }
+h1, h2, h3 { margin: 0; text-wrap: balance; letter-spacing: -.025em; line-height: 1.1; }
+h1 { font-size: clamp(2.1rem, 1.3rem + 2.7vw, 3.5rem); font-weight: 760; line-height: 1.04; }
+h2 { font-size: clamp(1.7rem, 1.3rem + 1.5vw, 2.5rem); font-weight: 720; }
+h3 { font-size: 1.25rem; font-weight: 650; letter-spacing: -.015em; }
+p { margin: 0; max-width: 62ch; text-wrap: pretty; }
+
+.unseen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.skip { position: fixed; left: 12px; top: -60px; z-index: 5; padding: 10px 16px; border-radius: 20px; background: var(--text); color: var(--ground); }
+.skip:focus { top: 12px; }
+
+.glass {
+  background: var(--glass);
+  -webkit-backdrop-filter: blur(26px) saturate(1.7);
+  backdrop-filter: blur(26px) saturate(1.7);
+  border: 1px solid var(--line);
+  box-shadow: inset 0 1px 0 var(--glint), 0 14px 40px var(--shade);
+}
+@media (prefers-reduced-transparency: reduce) {
+  .glass { background: color-mix(in srgb, var(--ground) 88%, var(--text)); -webkit-backdrop-filter: none; backdrop-filter: none; }
+}
+
+/* The title bar: two capsules over the page, as in the window. */
+.bar { position: fixed; inset: 10px var(--side) auto; z-index: 3; display: flex; justify-content: space-between; gap: 12px; pointer-events: none; }
+.capsule { display: flex; align-items: center; gap: 2px; padding: 4px; border-radius: 24px; pointer-events: auto; font-size: 15px; font-weight: 520; }
+.capsule a, .source { color: var(--text); text-decoration: none; white-space: nowrap; }
+.capsule a { padding: 8px 14px; border-radius: 20px; }
+.capsule .brand { display: flex; align-items: center; gap: 8px; padding-left: 10px; font-weight: 700; letter-spacing: -.02em; }
+.source { padding: 8px 20px; }
+.capsule .tab:hover, .source:hover { background-color: var(--control); }
+
+/* The covers, and the pane of glass over them. */
+.hero { position: relative; display: grid; align-items: center; padding: 88px 0 24px; overflow-x: clip; }
+.hero > * { grid-area: 1 / 1; }
+.wall {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: clamp(12px, 1.7vw, 26px);
+  /* Wider than the window: the covers go on past its edges, as a shelf of the app does. */
+  width: 112vw;
+  margin: 0 0 0 -6vw;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+.wall label { position: relative; display: block; cursor: pointer; }
+.wall input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+.wall img { width: 100%; border-radius: var(--card); box-shadow: 0 10px 28px var(--shade); transition: transform .25s cubic-bezier(.2, .7, .2, 1); }
+.wall label:hover img { transform: translateY(-4px); }
+.wall input:checked + img { outline: 3px solid var(--text); outline-offset: 4px; }
+/* Reached with the keyboard, a cover comes out from behind the pane. */
+.wall label:has(input:focus-visible) { z-index: 2; }
+.wall input:focus-visible + img { outline: 3px solid var(--accent-text); outline-offset: 4px; }
+
+.pane {
+  position: relative;
+  z-index: 1;
+  align-self: center;
+  width: min(600px, 100% - 2 * var(--side));
+  margin-left: calc(var(--side) + clamp(0px, 3vw, 52px));
+  padding: clamp(24px, 3vw, 44px);
+  border-radius: calc(var(--panel) + 8px);
+  background: color-mix(in srgb, var(--glass), var(--glow) 38%);
+}
+.lead { margin-top: 18px; font-size: 1.16rem; line-height: 1.5; }
+.actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 28px; }
+.button {
+  display: inline-block;
+  padding: 11px 24px;
+  border-radius: 24px;
+  background: var(--control);
+  box-shadow: inset 0 1px 0 var(--glint);
+  color: var(--text);
+  font-weight: 620;
+  text-decoration: none;
+}
+.button:hover { background: color-mix(in srgb, var(--control), var(--text) 12%); }
+.accent { background: var(--accent); color: #fff; }
+.accent:hover { background: color-mix(in srgb, var(--accent), #000 14%); }
+.button:active { transform: scale(.98); }
+.hint { margin-top: 24px; color: var(--weak); font-size: .94rem; }
+
+/* The sections. */
+main > section:not(.hero), footer { max-width: 1240px; margin-inline: auto; padding: clamp(56px, 8vw, 104px) var(--side) 0; }
+.text { display: grid; gap: 14px; margin-bottom: 28px; }
+.text > p { font-size: 1.1rem; color: var(--weak); }
+.text > .note, .note { color: var(--weak); font-size: .95rem; }
+
+.views { display: inline-flex; max-width: 100%; margin-bottom: 22px; padding: 3px; border-radius: 22px; background: var(--control); box-shadow: inset 0 0 0 1px var(--line); }
+.views[hidden] { display: none; }
+.views button { border: 0; padding: 8px clamp(12px, 2.4vw, 22px); border-radius: 19px; background: none; color: var(--text); font: inherit; font-size: 15px; font-weight: 540; cursor: pointer; }
+.views button:hover { background: var(--hover); }
+.views button[aria-pressed="true"] { background: var(--control); box-shadow: inset 0 1px 0 var(--glint), 0 2px 8px var(--shade); }
+
+figure { margin: 0; }
+figure img { width: 100%; border-radius: 12px; box-shadow: 0 0 0 1px var(--line), 0 30px 80px var(--shade); }
+figcaption { margin-top: 14px; color: var(--weak); font-size: .92rem; }
+
+/* Lists look like the lists of the app: a hairline between rows, a soft fill under the pointer. */
+.rows { margin: 0; padding: 0; list-style: none; }
+.rows > div { display: grid; grid-template-columns: minmax(190px, 1fr) 2.4fr; gap: 6px 32px; padding: 18px 0; border-top: 1px solid var(--line); }
+.rows > div:last-child { border-bottom: 1px solid var(--line); }
+dt { font-weight: 620; }
+dd { margin: 0; color: var(--weak); max-width: 66ch; }
+dd code { color: var(--text); }
+
+.small { display: grid; grid-template-columns: 1fr 1.25fr; gap: 24px clamp(28px, 6vw, 88px); align-items: start; }
+table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+caption { caption-side: bottom; padding-top: 14px; text-align: left; color: var(--weak); font-size: .92rem; }
+th, td { padding: 14px 0; border-block: 1px solid var(--line); text-align: left; vertical-align: top; }
+th { font-weight: 400; color: var(--weak); padding-right: 20px; }
+td { font-weight: 620; text-align: right; white-space: nowrap; }
+
+.files li { border-top: 1px solid var(--line); }
+.files li:last-child { border-bottom: 1px solid var(--line); }
+.files a { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 18px; margin-inline: -14px; padding: 16px 14px; border-radius: var(--row); color: var(--text); text-decoration: none; }
+.files a[href]:hover { background: var(--hover); }
+.files b { font-weight: 620; }
+.files span { color: var(--weak); }
+.files a[href]::after { content: "Download"; margin-left: auto; color: var(--accent-text); font-weight: 560; }
+#download .note { margin-top: 20px; }
+#download h3 { margin: 48px 0 10px; }
+#download h3 + p { color: var(--weak); }
+pre { margin: 16px 0 0; padding: 18px 20px; overflow-x: auto; border-radius: var(--card); background: var(--control); line-height: 1.7; }
+
+footer { display: grid; gap: 8px; padding-bottom: 56px; color: var(--weak); font-size: .95rem; }
+
+@media (max-width: 1080px) {
+  .wall { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+@media (max-width: 760px) {
+  body { font-size: 16px; }
+  .capsule .tab:not([href="#download"]) { display: none; }
+  .hero { display: block; padding: 76px 0 0; }
+  .wall { gap: 12px; }
+  .wall img { border-radius: 12px; }
+  /* The glass still lies over covers: it climbs over their last row. */
+  .pane { width: auto; margin: -20vw var(--side) 0; }
+  .rows > div, .small { grid-template-columns: 1fr; }
+  .rows > div { padding: 16px 0; }
+}
+@media (max-width: 420px) {
+  .capsule .tab[href="#download"] { display: none; }
+  .views button { padding-inline: 11px; font-size: 14px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  :root, .wall img { transition: none; }
+}
