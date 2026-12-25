@@ -138,7 +138,7 @@ impl Hidden {
         self.app
             .playback()
             .current()
-            .map(|track| track.title.clone())
+            .map(|track| track.title.to_string())
     }
 }
 

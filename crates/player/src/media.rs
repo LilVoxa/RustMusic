@@ -170,11 +170,15 @@ impl NowPlaying {
     pub fn of(playback: &Playback) -> Option<Self> {
         let track = playback.current()?;
         Some(Self {
-            key: track.path.clone(),
-            title: track.title.clone(),
+            key: track.path.to_string(),
+            title: track.title.to_string(),
             artist: track_artist(track).to_owned(),
-            album: track.album.clone().unwrap_or_default(),
-            album_artist: track.album_artist.clone().or_else(|| track.artist.clone()),
+            album: track.album.as_deref().unwrap_or_default().to_owned(),
+            album_artist: track
+                .album_artist
+                .as_ref()
+                .or(track.artist.as_ref())
+                .map(ToString::to_string),
             duration: playback.duration(),
             status: playback.status(),
             position: playback.position(),

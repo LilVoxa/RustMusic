@@ -2,13 +2,14 @@
 //! The pages are drawn in [`crate::pages`], the floating player and the queue in
 //! [`crate::bar`].
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, Id, Key, Modifiers, PointerButton, Popup, TextureHandle};
-use rustmusic_core::grouping::SearchResult;
+use rustmusic_core::grouping::{Library, SearchResult};
 use rustmusic_core::library::{TAG_CACHE_CAPACITY, TagCache};
 use rustmusic_core::models::{Album, Artist, Track};
 
@@ -43,6 +44,8 @@ const NOTICE_SECONDS: f64 = 6.0;
 /// time shows, and otherwise (the line then moves by a point or two at a time).
 const SEEKING_REPAINT: Duration = Duration::from_millis(250);
 const PLAYING_REPAINT: Duration = Duration::from_secs(1);
+/// The same while another program has the keyboard.
+const BACKGROUND_REPAINT: Duration = Duration::from_secs(2);
 /// How long the window has been hidden when the memory only drawing needs is given back.
 const RESTS_AFTER: Duration = Duration::from_secs(10);
 /// Frames drawn one after another when the window opens, where the graphics driver needs it (see
@@ -156,12 +159,12 @@ pub struct LibraryView {
     artists: HashMap<String, usize>,
     /// Artist indexes by name key, so a row finds its artist without a scan.
     artist_names: HashMap<String, usize>,
-    /// The album of each track that has one, by track path.
-    track_albums: HashMap<String, usize>,
+    /// The album of each track that has one, in the order of the tracks.
+    track_albums: Vec<Option<u32>>,
     /// Album indexes, the album with the newest file first.
-    recent_albums: Vec<usize>,
+    recent_albums: Vec<u32>,
     /// Track indexes, the newest file first.
-    recent_tracks: Vec<usize>,
+    recent_tracks: Vec<u32>,
     /// Artists with an album, the one with the newest album first, each with that album
     /// (whose cover is their picture).
     recent_artists: Vec<(usize, usize)>,
@@ -170,10 +173,19 @@ pub struct LibraryView {
 }
 
 /// Indexes of `times`, the newest first; equal times keep their order.
-fn newest_first(times: &[SystemTime]) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..times.len()).collect();
-    order.sort_by(|&a, &b| times.get(b).cmp(&times.get(a)).then(a.cmp(&b)));
-    order
+fn newest_first(times: &[SystemTime]) -> Vec<u32> {
+    let mut order: Vec<(Reverse<SystemTime>, u32)> =
+        times.iter().copied().map(Reverse).zip(0..).collect();
+    order.sort_unstable();
+    order.into_iter().map(|(_, index)| index).collect()
+}
+
+/// The place of the track of this path. Libraries hold their tracks in the order of the paths.
+fn place_of(library: &Library, path: &str) -> Option<usize> {
+    library
+        .tracks
+        .binary_search_by(|track| track.path.as_str().cmp(path))
+        .ok()
 }
 
 impl LibraryView {
@@ -198,26 +210,19 @@ impl LibraryView {
                 .entry(rustmusic_core::grouping::artist_key(&artist.name))
                 .or_insert(index);
         }
-        let track_albums = library
-            .albums
-            .iter()
-            .enumerate()
-            .flat_map(|(index, album)| {
-                album
-                    .tracks
-                    .iter()
-                    .map(move |track| (track.path.clone(), index))
-            })
-            .collect();
+        let mut track_albums = vec![None; library.tracks.len()];
+        for (index, album) in (0..).zip(&library.albums) {
+            for track in &album.tracks {
+                if let Some(slot) =
+                    place_of(library, &track.path).and_then(|place| track_albums.get_mut(place))
+                {
+                    *slot = Some(index);
+                }
+            }
+        }
 
         // When a file was added: its modification time; unknown times count as the oldest.
-        let added = |track: &Arc<Track>| {
-            loaded
-                .modified
-                .get(&track.path)
-                .copied()
-                .unwrap_or(UNIX_EPOCH)
-        };
+        let added = |track: &Arc<Track>| track.modified.unwrap_or(UNIX_EPOCH);
         let track_times: Vec<SystemTime> = library.tracks.iter().map(added).collect();
         let album_times: Vec<SystemTime> = library
             .albums
@@ -231,7 +236,7 @@ impl LibraryView {
         let rank: HashMap<usize, usize> = recent_albums
             .iter()
             .enumerate()
-            .map(|(rank, &album)| (album, rank))
+            .map(|(rank, &album)| (album as usize, rank))
             .collect();
         let mut ranked: Vec<(usize, usize, usize)> = library
             .artists
@@ -275,14 +280,14 @@ impl LibraryView {
     pub fn recent_albums(&self) -> impl Iterator<Item = &Arc<Album>> {
         self.recent_albums
             .iter()
-            .filter_map(|&index| self.loaded.library.albums.get(index))
+            .filter_map(|&index| self.loaded.library.albums.get(index as usize))
     }
 
     /// The tracks, the most recently added first.
     pub fn recent_tracks(&self) -> impl Iterator<Item = &Arc<Track>> {
         self.recent_tracks
             .iter()
-            .filter_map(|&index| self.loaded.library.tracks.get(index))
+            .filter_map(|&index| self.loaded.library.tracks.get(index as usize))
     }
 
     /// The artists that have an album, the one with the most recently added album first,
@@ -290,7 +295,7 @@ impl LibraryView {
     pub fn recent_artists(&self) -> impl Iterator<Item = (&Artist, &Arc<Album>)> {
         self.recent_artists.iter().filter_map(|&(artist, album)| {
             Some((
-                self.loaded.library.artists.get(artist)?,
+                &**self.loaded.library.artists.get(artist)?,
                 self.loaded.library.albums.get(album)?,
             ))
         })
@@ -309,19 +314,25 @@ impl LibraryView {
         self.loaded
             .library
             .albums
-            .get(*self.track_albums.get(&track.path)?)
+            .get(self.album_place(&track.path)?)
+    }
+
+    /// The place of the album that the track of this path belongs to.
+    fn album_place(&self, path: &str) -> Option<usize> {
+        let place = place_of(&self.loaded.library, path)?;
+        Some((*self.track_albums.get(place)?)? as usize)
     }
 
     pub fn album(&self, id: &str) -> Option<&Arc<Album>> {
         self.loaded.library.albums.get(*self.albums.get(id)?)
     }
 
-    pub fn artist(&self, id: &str) -> Option<&Artist> {
+    pub fn artist(&self, id: &str) -> Option<&Arc<Artist>> {
         self.loaded.library.artists.get(*self.artists.get(id)?)
     }
 
     /// The artist entry with this name (compared without case), if any.
-    pub fn artist_named(&self, name: &str) -> Option<&Artist> {
+    pub fn artist_named(&self, name: &str) -> Option<&Arc<Artist>> {
         let index = self
             .artist_names
             .get(&rustmusic_core::grouping::artist_key(name))?;
@@ -349,7 +360,7 @@ impl Played {
         }
         let mut albums = Vec::new();
         for path in plays.recent() {
-            if let Some(&album) = library.track_albums.get(path)
+            if let Some(album) = library.album_place(path)
                 && !albums.contains(&album)
             {
                 albums.push(album);
@@ -358,16 +369,10 @@ impl Played {
                 }
             }
         }
-        let places: HashMap<&str, usize> = library
-            .tracks()
-            .iter()
-            .enumerate()
-            .map(|(index, track)| (track.path.as_str(), index))
-            .collect();
         let tracks = plays
             .most_played()
             .into_iter()
-            .filter_map(|path| places.get(path).copied())
+            .filter_map(|path| place_of(&library.loaded.library, path))
             .take(crate::home::MOST_TRACKS)
             .collect();
         Self { albums, tracks }
@@ -1147,7 +1152,12 @@ impl PlayerApp {
             current.root == loaded.root
                 && current.library.tracks.len() == loaded.library.tracks.len()
                 && current.skipped.len() == loaded.skipped.len()
-                && current.modified == loaded.modified
+                && current
+                    .library
+                    .tracks
+                    .iter()
+                    .zip(&loaded.library.tracks)
+                    .all(|(a, b)| a.path == b.path && a.modified == b.modified)
         });
         if unchanged {
             return;
@@ -1176,14 +1186,15 @@ impl PlayerApp {
         if !self.playback.queue().is_empty() {
             return;
         }
-        let tracks: HashMap<&str, &Arc<Track>> = library
-            .tracks()
-            .iter()
-            .map(|track| (track.path.as_str(), track))
-            .collect();
-        if let Some(restored) =
-            saved.resolve(|path| tracks.get(path).map(|track| Arc::clone(track)))
-        {
+        // Music started while the folder was still being read keeps playing.
+        if self.playback.current().is_some() {
+            return;
+        }
+        let library = &library.loaded.library;
+        if let Some(restored) = saved.resolve(|path| {
+            let track = library.tracks.get(place_of(library, path)?)?;
+            Some(Arc::clone(track))
+        }) {
             self.playback.restore(
                 restored.tracks,
                 restored.order,
@@ -1227,6 +1238,12 @@ impl PlayerApp {
             match event {
                 LoaderEvent::Cached(loaded) => {
                     if self.library.is_none() {
+                        self.set_library(loaded);
+                    }
+                }
+                // Not under the hands of someone who is picking tracks.
+                LoaderEvent::Partial(loaded) => {
+                    if self.selection.is_none() {
                         self.set_library(loaded);
                     }
                 }
@@ -1477,6 +1494,8 @@ impl PlayerApp {
         if self.playback.is_playing() {
             ctx.request_repaint_after(if self.seek_line_active {
                 SEEKING_REPAINT
+            } else if ctx.input(|input| input.viewport().focused == Some(false)) {
+                BACKGROUND_REPAINT
             } else {
                 PLAYING_REPAINT
             });
@@ -1602,12 +1621,21 @@ impl PlayerApp {
             .duration()
             .filter(|duration| !duration.is_zero())
             .map(|duration| start + duration.as_secs_f64().round() as i64);
-        let artist = track.artist.clone().or_else(|| track.album_artist.clone());
-        let album = track.album.clone().filter(|album| !album.trim().is_empty());
+        let artist = track
+            .artist
+            .as_ref()
+            .or(track.album_artist.as_ref())
+            .map(ToString::to_string);
+        let album = track
+            .album
+            .as_ref()
+            .map(ToString::to_string)
+            .filter(|album| !album.trim().is_empty());
         let album_artist = track
             .album_artist
-            .clone()
-            .or_else(|| track.artist.clone())
+            .as_ref()
+            .or(track.artist.as_ref())
+            .map(ToString::to_string)
             .unwrap_or_default();
         let cover_key = match (&album, &artist) {
             (Some(album), _) if !album_artist.trim().is_empty() => {
@@ -1632,7 +1660,7 @@ impl PlayerApp {
                                 album_artist,
                                 album,
                                 artist: artist.clone().unwrap_or_default(),
-                                title: track.title.clone(),
+                                title: track.title.to_string(),
                             },
                         );
                     }
@@ -1640,10 +1668,10 @@ impl PlayerApp {
             }
         }
         Some(PlayingForDiscord {
-            track: track.id.clone(),
+            track: track.id.to_string(),
             cover_key,
             activity: Activity {
-                title: track.title.clone(),
+                title: track.title.to_string(),
                 artist,
                 start: Some(start),
                 end,
@@ -2064,7 +2092,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         crate::fixture::write_library(dir.path(), false).unwrap();
         let files = scan(dir.path(), &TagCache::new(1000)).unwrap();
-        let loaded = LoadedLibrary::from_files(dir.path().to_path_buf(), files);
+        let loaded = LoadedLibrary::from_files(dir.path().to_path_buf(), &files);
         (dir, loaded)
     }
 
@@ -2124,7 +2152,16 @@ mod tests {
     #[test]
     fn without_file_times_the_library_order_is_kept() {
         let (_dir, mut loaded) = fixture_view();
-        loaded.modified.clear();
+        let mut tracks: Vec<Track> = loaded
+            .library
+            .tracks
+            .iter()
+            .map(|track| Track::clone(track))
+            .collect();
+        for track in &mut tracks {
+            track.modified = None;
+        }
+        loaded.library = rustmusic_core::grouping::build(tracks);
         let view = LibraryView::new(loaded);
         let recent: Vec<&str> = view
             .recent_albums()

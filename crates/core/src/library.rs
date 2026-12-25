@@ -8,7 +8,7 @@ use std::io::{self, ErrorKind};
 use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::SystemTime;
 
@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
 use crate::models::{Skipped, Track};
-use crate::text::{stable_id, truncate};
+use crate::text::{Id, Texts, truncate};
 
 /// File extensions (lower case) of the supported audio formats, with the content type used to
 /// stream them. Each one is a format the `lofty` crate reads: MPEG audio, FLAC, WAV, AIFF,
@@ -333,6 +333,22 @@ impl TagCache {
         info
     }
 
+    /// What is known of each file, in the same order; `None` for one that has to be read.
+    fn known(&self, files: &[FoundFile]) -> Vec<Option<ReadResult>> {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        files
+            .iter()
+            .map(|file| {
+                let entry = entries.get_mut(&file.path)?;
+                if entry.size != file.size || Some(entry.modified) != file.modified {
+                    return None;
+                }
+                entry.last_used = self.clock.fetch_add(1, Ordering::Relaxed);
+                Some(entry.info.clone())
+            })
+            .collect()
+    }
+
     /// Reads the size and modification time of `path`, then its information.
     pub fn read_path(&self, path: &Path) -> io::Result<(u64, ReadResult)> {
         let metadata = fs::metadata(path)?;
@@ -439,9 +455,6 @@ pub fn scan(root: &Path, cache: &TagCache) -> Result<Vec<ScannedFile>, AppError>
 /// Like [`scan`], and calls `progress(done, total)` once the folder has been walked (with
 /// `done` 0) and after each file has been read. When `progress` answers
 /// [`ControlFlow::Break`], the scan stops and returns the files read so far.
-///
-/// Several files are read at once: opening one takes far longer than parsing it (the disk, the
-/// network, the system's antivirus), most of all the first time.
 pub fn scan_with_progress<F>(
     root: &Path,
     cache: &TagCache,
@@ -450,30 +463,85 @@ pub fn scan_with_progress<F>(
 where
     F: FnMut(usize, usize) -> ControlFlow<()>,
 {
-    let found = find_audio_files(root)?;
-    let total = found.len();
-    if progress(0, total).is_break() {
-        return Ok(Vec::new());
+    let found = find_files(root)?;
+    Ok(read_files(found, cache, |step| {
+        progress(step.done, step.total)
+    }))
+}
+
+/// How far [`read_files`] is.
+pub struct Step<'a> {
+    pub done: usize,
+    pub total: usize,
+    /// A place for every file, in path order, filled once the file has been read.
+    files: &'a [Option<ScannedFile>],
+}
+
+impl Step<'_> {
+    /// The files read so far, in path order.
+    pub fn files(&self) -> impl Iterator<Item = &ScannedFile> {
+        self.files.iter().flatten()
     }
+}
+
+/// The information of the files found by [`find_files`], from the cache or read from the file,
+/// with progress as in [`scan_with_progress`].
+///
+/// Several files are read at once: opening one takes far longer than parsing it (the disk, the
+/// network, the system's antivirus), most of all the first time.
+pub fn read_files<F>(found: Vec<FoundFile>, cache: &TagCache, mut progress: F) -> Vec<ScannedFile>
+where
+    F: FnMut(Step<'_>) -> ControlFlow<()>,
+{
+    let total = found.len();
+    let mut read: Vec<Option<ScannedFile>> = Vec::new();
+    let mut done = 0;
+    let mut step = |done: usize, files: &[Option<ScannedFile>]| {
+        progress(Step { done, total, files }).is_break()
+    };
+    if step(done, &read) {
+        return Vec::new();
+    }
+
+    // What the cache knows needs no reader: at most starts of the player, that is everything.
+    let known = cache.known(&found);
+    let mut unknown = Vec::new();
+    read.reserve_exact(total);
+    for (index, (file, info)) in found.into_iter().zip(known).enumerate() {
+        read.push(match info {
+            Some(info) => Some(ScannedFile {
+                path: file.path,
+                size: file.size,
+                modified: file.modified,
+                info,
+            }),
+            None => {
+                unknown.push((index, file.path));
+                None
+            }
+        });
+    }
+    for _ in unknown.len()..total {
+        done += 1;
+        if step(done, &read) {
+            return read.into_iter().flatten().take(done).collect();
+        }
+    }
+
     let readers = thread::available_parallelism()
         .map_or(1, usize::from)
+        .saturating_mul(2)
         .min(MAX_READERS)
-        .min(total);
+        .min(unknown.len());
     let next = AtomicUsize::new(0);
     let (sender, results) = mpsc::sync_channel(READ_AHEAD);
-    let mut read: Vec<Option<ScannedFile>> = Vec::new();
-    read.resize_with(total, || None);
     thread::scope(|scope| {
         for _ in 0..readers {
-            let (sender, next, found) = (sender.clone(), &next, &found);
+            let (sender, next, unknown) = (sender.clone(), &next, &unknown);
             scope.spawn(move || {
-                loop {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(path) = found.get(index) else {
-                        return;
-                    };
+                while let Some((index, path)) = unknown.get(next.fetch_add(1, Ordering::Relaxed)) {
                     // Nobody listens any more once the scan is stopped.
-                    if sender.send((index, scan_file(path, cache))).is_err() {
+                    if sender.send((*index, scan_file(path, cache))).is_err() {
                         return;
                     }
                 }
@@ -481,22 +549,26 @@ where
         }
         drop(sender);
         // Moved in, so that stopping early also stops the readers.
-        for (done, (index, file)) in results.into_iter().enumerate() {
+        for (index, file) in results {
             if let Some(slot) = read.get_mut(index) {
                 *slot = file;
             }
-            if progress(done + 1, total).is_break() {
+            done += 1;
+            if step(done, &read) {
                 break;
             }
         }
     });
-    Ok(read.into_iter().flatten().collect())
+    read.into_iter().flatten().collect()
 }
 
-/// Most files read at once by a scan.
-const MAX_READERS: usize = 8;
+/// Most files read at once by a scan. They mostly wait for the antivirus or the network, so
+/// there may be more of them than processors.
+const MAX_READERS: usize = 16;
 /// Files read before the scan has taken note of them, at most.
-const READ_AHEAD: usize = 64;
+const READ_AHEAD: usize = 1024;
+/// Most folders listed at once.
+const MAX_WALKERS: usize = 8;
 
 /// The information of one file found by a walk; `None` when it is gone or cannot be opened.
 fn scan_file(path: &Path, cache: &TagCache) -> Option<ScannedFile> {
@@ -513,73 +585,154 @@ fn scan_file(path: &Path, cache: &TagCache) -> Option<ScannedFile> {
     })
 }
 
-/// The supported audio files under `root`, ordered by path.
-fn find_audio_files(root: &Path) -> Result<Vec<PathBuf>, AppError> {
-    let mut files = Vec::new();
-    let mut pending = vec![root.to_path_buf()];
-    let mut first = true;
+/// A supported audio file found by a walk, not read yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundFile {
+    pub path: PathBuf,
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+}
 
-    while let Some(dir) = pending.pop() {
-        let entries = match fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(error) if first => {
-                log::error!("cannot read folder {}: {error}", dir.display());
-                return Err(AppError::Internal);
+/// The folders still to list, and how many are being listed.
+struct Walk {
+    pending: Vec<PathBuf>,
+    busy: usize,
+}
+
+/// The supported audio files under `root`, ordered by path, with their size and modification
+/// time as the folder lists them (on Windows this opens no file). Several folders are listed
+/// at once.
+pub fn find_files(root: &Path) -> Result<Vec<FoundFile>, AppError> {
+    let mut files = Vec::new();
+    let mut pending = Vec::new();
+    list_folder(root, &mut files, &mut pending).map_err(|error| {
+        log::error!("cannot read folder {}: {error}", root.display());
+        AppError::Internal
+    })?;
+
+    let walkers = if pending.is_empty() {
+        0
+    } else {
+        thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(MAX_WALKERS)
+    };
+    let walk = Mutex::new(Walk { pending, busy: 0 });
+    let changed = Condvar::new();
+    thread::scope(|scope| {
+        let walkers: Vec<_> = (0..walkers)
+            .map(|_| scope.spawn(|| walk_folders(&walk, &changed)))
+            .collect();
+        for walker in walkers {
+            files.extend(walker.join().unwrap_or_default());
+        }
+    });
+    files.sort_unstable_by(|a, b| {
+        a.path
+            .as_os_str()
+            .as_encoded_bytes()
+            .cmp(b.path.as_os_str().as_encoded_bytes())
+    });
+    Ok(files)
+}
+
+/// Lists folders until none is left, here or with the other walkers.
+fn walk_folders(walk: &Mutex<Walk>, changed: &Condvar) -> Vec<FoundFile> {
+    let mut files = Vec::new();
+    let mut inner = Vec::new();
+    let mut state = walk.lock().unwrap_or_else(PoisonError::into_inner);
+    loop {
+        if let Some(folder) = state.pending.pop() {
+            state.busy += 1;
+            drop(state);
+            if let Err(error) = list_folder(&folder, &mut files, &mut inner) {
+                log::warn!("skipping folder {}: {error}", folder.display());
             }
+            state = walk.lock().unwrap_or_else(PoisonError::into_inner);
+            state.busy -= 1;
+            state.pending.append(&mut inner);
+            changed.notify_all();
+        } else if state.busy == 0 {
+            return files;
+        } else {
+            state = changed.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+/// Adds the audio files of one folder to `files` and its folders to `folders`.
+fn list_folder(
+    dir: &Path,
+    files: &mut Vec<FoundFile>,
+    folders: &mut Vec<PathBuf>,
+) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = match entry {
+            Ok(entry) => entry,
             Err(error) => {
-                log::warn!("skipping folder {}: {error}", dir.display());
+                log::warn!("skipping an entry of {}: {error}", dir.display());
                 continue;
             }
         };
-        first = false;
-
-        for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(error) => {
-                    log::warn!("skipping an entry of {}: {error}", dir.display());
-                    continue;
-                }
-            };
-            let path = entry.path();
-            let Ok(file_type) = entry.file_type() else {
-                log::warn!("skipping {}: unknown file type", path.display());
-                continue;
-            };
-            if file_type.is_dir() {
-                pending.push(path);
-            } else if file_type.is_file() && is_supported_audio(&path) {
-                files.push(path);
-            } else {
-                log::debug!("ignoring {}", path.display());
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            log::warn!("skipping {}: unknown file type", path.display());
+            continue;
+        };
+        if file_type.is_dir() {
+            folders.push(path);
+        } else if file_type.is_file() && is_supported_audio(&path) {
+            match entry.metadata() {
+                Ok(metadata) => files.push(FoundFile {
+                    path,
+                    size: metadata.len(),
+                    modified: metadata.modified().ok(),
+                }),
+                Err(error) => log::warn!("skipping {}: {error}", path.display()),
             }
+        } else {
+            log::debug!("ignoring {}", path.display());
         }
     }
-
-    files.sort();
-    Ok(files)
+    Ok(())
 }
 
 /// Builds the track answered for an audio file.
 pub fn track_from(path: &Path, size: u64, info: &FileInfo) -> Track {
+    shared_track(path, size, None, info, &mut Texts::default())
+}
+
+/// Builds a track that shares its names with the others made with `texts`.
+fn shared_track(
+    path: &Path,
+    size: u64,
+    modified: Option<SystemTime>,
+    info: &FileInfo,
+    texts: &mut Texts,
+) -> Track {
     let display = display_path(path);
+    let mut share = |text: &Option<String>| text.as_deref().map(|text| texts.share(text));
     Track {
-        id: stable_id(&format!("track:{display}")),
-        title: info.title.clone().unwrap_or_else(|| file_stem(path)),
-        artist: info.artist.clone(),
-        album: info.album.clone(),
-        album_artist: info.album_artist.clone(),
+        id: Id::of(&format!("track:{display}")),
+        title: match &info.title {
+            Some(title) => title.as_str().into(),
+            None => file_stem(path).into(),
+        },
+        artist: share(&info.artist),
+        album: share(&info.album),
+        album_artist: share(&info.album_artist),
         track_number: info.track_number,
         disc_number: info.disc_number,
         year: info.year,
-        genre: info.genre.clone(),
+        genre: share(&info.genre),
         duration_ms: info.duration_ms,
         bitrate_kbps: info.bitrate_kbps,
         sample_rate_hz: info.sample_rate_hz,
         channels: info.channels,
-        format: extension(path).unwrap_or_default(),
+        format: texts.share(&extension(path).unwrap_or_default()),
         size_bytes: size,
-        path: display,
+        modified,
+        path: display.into(),
     }
 }
 
@@ -592,12 +745,21 @@ pub fn skipped_reason(error: &str) -> String {
 }
 
 /// Splits scanned files into tracks and skipped files, both in path order.
-pub fn tracks_and_skipped(files: Vec<ScannedFile>) -> (Vec<Track>, Vec<Skipped>) {
+pub fn tracks_and_skipped<'a>(
+    files: impl IntoIterator<Item = &'a ScannedFile>,
+) -> (Vec<Track>, Vec<Skipped>) {
+    let mut texts = Texts::default();
     let mut tracks = Vec::new();
     let mut skipped = Vec::new();
     for file in files {
         match &file.info {
-            Ok(info) => tracks.push(track_from(&file.path, file.size, info)),
+            Ok(info) => tracks.push(shared_track(
+                &file.path,
+                file.size,
+                file.modified,
+                info,
+                &mut texts,
+            )),
             Err(error) => skipped.push(Skipped {
                 path: display_path(&file.path),
                 reason: skipped_reason(error),
@@ -695,7 +857,10 @@ mod tests {
         assert_eq!(track.artist, None);
         assert_eq!(track.format, "mp3");
         assert_eq!(track.size_bytes, 42);
-        assert_eq!(track.id, stable_id("track:/m/My Song.final.mp3"));
+        assert_eq!(
+            track.id,
+            crate::text::stable_id("track:/m/My Song.final.mp3")
+        );
     }
 
     #[test]
@@ -806,7 +971,7 @@ mod tests {
         assert_eq!(files[0].info.as_ref().unwrap().title.as_deref(), Some("A"));
         assert!(files[1].info.is_err());
 
-        let (tracks, skipped) = tracks_and_skipped(files);
+        let (tracks, skipped) = tracks_and_skipped(&files);
         assert_eq!(tracks.len(), 1);
         assert_eq!(skipped.len(), 1);
         assert!(

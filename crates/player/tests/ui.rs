@@ -210,7 +210,7 @@ fn upcoming(harness: &Harness<'_, PlayerApp>) -> Vec<String> {
         .playback()
         .queue()
         .upcoming()
-        .map(|track| track.title.clone())
+        .map(|track| track.title.to_string())
         .collect()
 }
 
@@ -826,7 +826,7 @@ fn flacora_history_rows_sort_filter_play_and_remove() {
     let (_fixture, mut harness) = flacora_filled();
     // The newest download is a real file of the music folder: it can be played.
     let track = harness.state().library().unwrap().library.tracks[0].clone();
-    harness.state_mut().flacora_mut().app.history[0].files = vec![track.path.clone()];
+    harness.state_mut().flacora_mut().app.history[0].files = vec![track.path.to_string()];
     press(&mut harness, "Library");
     harness.get_by_label("8 downloads");
 

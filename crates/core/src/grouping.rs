@@ -17,9 +17,11 @@
 
 use std::borrow::Borrow;
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+
+use memchr::memmem::Finder;
 
 use crate::models::{Album, Artist, Track};
 use crate::text::{comparable, stable_id};
@@ -32,50 +34,76 @@ pub const VARIOUS_ARTISTS: &str = "Various Artists";
 pub struct Library {
     pub tracks: Vec<Arc<Track>>,
     pub albums: Vec<Arc<Album>>,
-    pub artists: Vec<Artist>,
+    pub artists: Vec<Arc<Artist>>,
+    /// Made by [`build`] from the lists above.
+    index: Arc<SearchIndex>,
 }
 
 /// The folder of a track, as text.
-fn folder_of(track: &Track) -> String {
+fn folder_of(track: &Track) -> &str {
     Path::new(&track.path)
         .parent()
-        .map(|folder| folder.to_string_lossy().into_owned())
+        .and_then(Path::to_str)
         .unwrap_or_default()
 }
 
-/// The album artist of each track (in the same order): its own album-artist tag, or else the
-/// first one carried by a track of the same folder with the same album name. `None` for tracks
-/// without an album tag or without any such tag. `tracks` must be in path order.
-pub fn effective_album_artists(tracks: &[Arc<Track>]) -> Vec<Option<String>> {
-    let mut by_folder: HashMap<(String, String), String> = HashMap::new();
-    for track in tracks {
-        if let (Some(album), Some(album_artist)) = (&track.album, &track.album_artist) {
-            by_folder
-                .entry((folder_of(track), comparable(album)))
-                .or_insert_with(|| album_artist.clone());
-        }
-    }
-    tracks
-        .iter()
-        .map(|track| {
-            let album = track.album.as_deref()?;
-            track.album_artist.clone().or_else(|| {
-                by_folder
-                    .get(&(folder_of(track), comparable(album)))
-                    .cloned()
-            })
-        })
-        .collect()
+/// Numbers for names compared without case: equal names have the same number. Each different
+/// spelling is worked out once, however many tracks carry it.
+#[derive(Default)]
+struct Names<'a> {
+    spellings: HashMap<&'a str, u32>,
+    numbers: HashMap<String, u32>,
+    /// The [`comparable`] form of each number.
+    forms: Vec<String>,
 }
 
-/// The identity of the album a track belongs to, given its effective album artist, or `None`
-/// without an album tag: album name and album artist, or album name and folder.
-pub fn album_key(track: &Track, album_artist: Option<&str>) -> Option<String> {
-    let name = comparable(track.album.as_deref()?);
-    Some(match album_artist {
-        Some(album_artist) => format!("{name}\u{1f}{}", comparable(album_artist)),
-        None => format!("{name}\u{1f}folder\u{1f}{}", folder_of(track)),
-    })
+impl<'a> Names<'a> {
+    fn number(&mut self, name: &'a str) -> u32 {
+        if let Some(&known) = self.spellings.get(name) {
+            return known;
+        }
+        let number = self.number_of_form(comparable(name));
+        self.spellings.insert(name, number);
+        number
+    }
+
+    fn number_of_form(&mut self, form: String) -> u32 {
+        *self.numbers.entry(form).or_insert_with_key(|form| {
+            self.forms.push(form.clone());
+            self.forms.len() as u32 - 1
+        })
+    }
+
+    fn form(&self, number: u32) -> &str {
+        self.forms.get(number as usize).map_or("", String::as_str)
+    }
+}
+
+/// The identity of the album a track belongs to: album name, and album artist or folder.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum AlbumKey<'a> {
+    Artist(u32, u32),
+    Folder(u32, &'a str),
+}
+
+impl AlbumKey<'_> {
+    fn text(self, names: &Names<'_>) -> String {
+        match self {
+            Self::Artist(name, artist) => {
+                format!("{}\u{1f}{}", names.form(name), names.form(artist))
+            }
+            Self::Folder(name, folder) => {
+                format!("{}\u{1f}folder\u{1f}{folder}", names.form(name))
+            }
+        }
+    }
+}
+
+/// The names one track carries, as numbers.
+struct TrackNames {
+    artist: Option<u32>,
+    album: Option<u32>,
+    album_artist: Option<u32>,
 }
 
 /// The identity of an artist name.
@@ -88,15 +116,16 @@ pub fn artist_key(name: &str) -> String {
 pub fn album_artist<T: Borrow<Track>>(tracks: &[T]) -> String {
     if let Some(tagged) = tracks
         .iter()
-        .find_map(|track| track.borrow().album_artist.clone())
+        .find_map(|track| track.borrow().album_artist.as_deref())
     {
-        return tagged;
+        return tagged.to_owned();
     }
     let mut artists = tracks.iter().map(|track| track.borrow().artist.as_deref());
     match artists.next().flatten() {
         Some(first)
-            if artists
-                .all(|other| other.is_some_and(|other| comparable(other) == comparable(first))) =>
+            if artists.all(|other| {
+                other.is_some_and(|other| other == first || comparable(other) == comparable(first))
+            }) =>
         {
             first.to_owned()
         }
@@ -130,8 +159,9 @@ fn build_album(key: &str, mut tracks: Vec<Arc<Track>>) -> Album {
     // `tracks` is in path order here, so the name comes from the first file by path.
     let name = tracks
         .iter()
-        .find_map(|track| track.album.clone())
-        .unwrap_or_default();
+        .find_map(|track| track.album.as_deref())
+        .unwrap_or_default()
+        .to_owned();
     let artist = album_artist(&tracks);
     tracks.sort_by(|a, b| track_order(a, b));
     Album {
@@ -145,12 +175,29 @@ fn build_album(key: &str, mut tracks: Vec<Arc<Track>>) -> Album {
     }
 }
 
-#[derive(Default)]
-struct ArtistEntry {
-    name: String,
+struct ArtistEntry<'a> {
+    name: &'a str,
     track_count: usize,
-    album_keys: BTreeSet<String>,
+    /// May hold an album several times.
+    albums: Vec<AlbumKey<'a>>,
     loose_tracks: Vec<Arc<Track>>,
+}
+
+impl<'a> ArtistEntry<'a> {
+    fn new(name: &'a str) -> Self {
+        Self {
+            name,
+            track_count: 0,
+            albums: Vec::new(),
+            loose_tracks: Vec::new(),
+        }
+    }
+
+    fn add_album(&mut self, album: AlbumKey<'a>) {
+        if self.albums.last() != Some(&album) {
+            self.albums.push(album);
+        }
+    }
 }
 
 /// Groups tracks into albums and artists. The result does not depend on the input order.
@@ -158,27 +205,65 @@ pub fn build(mut tracks: Vec<Track>) -> Library {
     tracks.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.id.cmp(&b.id)));
     let tracks: Vec<Arc<Track>> = tracks.into_iter().map(Arc::new).collect();
 
-    // Albums.
-    let album_artists = effective_album_artists(&tracks);
-    let keys: Vec<Option<String>> = tracks
+    let mut names = Names::default();
+    let track_names: Vec<TrackNames> = tracks
         .iter()
-        .zip(&album_artists)
-        .map(|(track, album_artist)| album_key(track, album_artist.as_deref()))
+        .map(|track| TrackNames {
+            artist: track.artist.as_deref().map(|name| names.number(name)),
+            album: track.album.as_deref().map(|name| names.number(name)),
+            album_artist: track.album_artist.as_deref().map(|name| names.number(name)),
+        })
         .collect();
-    let mut album_tracks: HashMap<String, Vec<Arc<Track>>> = HashMap::new();
+
+    // The album artist of each track that has an album: its own tag, or else the first one
+    // carried by a track of the same folder with the same album name.
+    let mut by_folder: HashMap<(&str, u32), &str> = HashMap::new();
+    for (track, numbers) in tracks.iter().zip(&track_names) {
+        if let (Some(album), Some(album_artist)) = (numbers.album, &track.album_artist) {
+            by_folder
+                .entry((folder_of(track), album))
+                .or_insert(album_artist);
+        }
+    }
+    let album_artists: Vec<Option<&str>> = tracks
+        .iter()
+        .zip(&track_names)
+        .map(|(track, numbers)| {
+            let album = numbers.album?;
+            track
+                .album_artist
+                .as_deref()
+                .or_else(|| by_folder.get(&(folder_of(track), album)).copied())
+        })
+        .collect();
+
+    // Albums.
+    let keys: Vec<Option<AlbumKey<'_>>> = tracks
+        .iter()
+        .zip(&track_names)
+        .zip(&album_artists)
+        .map(|((track, numbers), album_artist)| {
+            let album = numbers.album?;
+            Some(match album_artist {
+                Some(artist) => AlbumKey::Artist(album, names.number(artist)),
+                None => AlbumKey::Folder(album, folder_of(track)),
+            })
+        })
+        .collect();
+    let mut album_tracks: HashMap<AlbumKey<'_>, Vec<Arc<Track>>> = HashMap::new();
     for (track, key) in tracks.iter().zip(&keys) {
         if let Some(key) = key {
             album_tracks
-                .entry(key.clone())
+                .entry(*key)
                 .or_default()
                 .push(Arc::clone(track));
         }
     }
-    let mut albums: Vec<(String, Arc<Album>)> = album_tracks
+    let mut albums: Vec<(AlbumKey<'_>, Arc<Album>)> = album_tracks
         .into_iter()
-        .map(|(key, tracks)| {
-            let album = Arc::new(build_album(&key, tracks));
-            (key, album)
+        .map(|(key, mut tracks)| {
+            tracks.shrink_to_fit();
+            (key, Arc::new(build_album(&key.text(&names), tracks)))
         })
         .collect();
     albums.sort_by_cached_key(|(_, album)| {
@@ -188,72 +273,163 @@ pub fn build(mut tracks: Vec<Track>) -> Library {
             album.id.clone(),
         )
     });
-    let album_places: HashMap<&str, usize> = albums
+    let album_places: HashMap<AlbumKey<'_>, usize> = albums
         .iter()
         .enumerate()
-        .map(|(place, (key, _))| (key.as_str(), place))
+        .map(|(place, (key, _))| (*key, place))
         .collect();
 
     // Artists: track artists, and the album-artist tags of the albums. A `Various Artists`
     // derived for a compilation without tags is not one.
-    let mut artists: HashMap<String, ArtistEntry> = HashMap::new();
-    for ((track, album), album_artist) in tracks.iter().zip(&keys).zip(&album_artists) {
-        if let Some(name) = &track.artist {
+    let mut artists: HashMap<u32, ArtistEntry<'_>> = HashMap::new();
+    for (((track, numbers), album), album_artist) in tracks
+        .iter()
+        .zip(&track_names)
+        .zip(&keys)
+        .zip(&album_artists)
+    {
+        if let (Some(name), Some(number)) = (&track.artist, numbers.artist) {
             let entry = artists
-                .entry(artist_key(name))
-                .or_insert_with(|| ArtistEntry {
-                    name: name.clone(),
-                    ..ArtistEntry::default()
-                });
+                .entry(number)
+                .or_insert_with(|| ArtistEntry::new(name));
             entry.track_count += 1;
             match album {
-                Some(key) => {
-                    entry.album_keys.insert(key.clone());
-                }
+                Some(key) => entry.add_album(*key),
                 None => entry.loose_tracks.push(Arc::clone(track)),
             }
         }
-        if let (Some(name), Some(key)) = (album_artist, album) {
+        if let (Some(name), Some(key)) = (*album_artist, album) {
             artists
-                .entry(artist_key(name))
-                .or_insert_with(|| ArtistEntry {
-                    name: name.clone(),
-                    ..ArtistEntry::default()
-                })
-                .album_keys
-                .insert(key.clone());
+                .entry(names.number(name))
+                .or_insert_with(|| ArtistEntry::new(name))
+                .add_album(*key);
         }
     }
-    let mut artists: Vec<Artist> = artists
+    let mut artists: Vec<Arc<Artist>> = artists
         .into_iter()
-        .map(|(key, entry)| {
+        .map(|(number, mut entry)| {
             let mut places: Vec<usize> = entry
-                .album_keys
+                .albums
                 .iter()
-                .filter_map(|key| album_places.get(key.as_str()).copied())
+                .filter_map(|key| album_places.get(key).copied())
                 .collect();
             places.sort_unstable();
+            places.dedup();
             let artist_albums: Vec<Arc<Album>> = places
                 .into_iter()
                 .filter_map(|place| albums.get(place))
                 .map(|(_, album)| Arc::clone(album))
                 .collect();
-            Artist {
-                id: stable_id(&format!("artist:{key}")),
-                name: entry.name,
+            entry.loose_tracks.shrink_to_fit();
+            Arc::new(Artist {
+                id: stable_id(&format!("artist:{}", names.form(number))),
+                name: entry.name.to_owned(),
                 track_count: entry.track_count,
                 album_count: artist_albums.len(),
                 albums: artist_albums,
                 loose_tracks: entry.loose_tracks,
-            }
+            })
         })
         .collect();
     artists.sort_by_cached_key(|artist| (text_key(&artist.name), artist.id.clone()));
 
+    let albums: Vec<Arc<Album>> = albums.into_iter().map(|(_, album)| album).collect();
+    let index = SearchIndex::new(&tracks, &track_names, &albums, &artists, names);
     Library {
         tracks,
-        albums: albums.into_iter().map(|(_, album)| album).collect(),
+        albums,
         artists,
+        index: Arc::new(index),
+    }
+}
+
+/// Texts one after the other in one string, a line each, so that a search goes through all of
+/// them in one go. A [`comparable`] form holds no line break: nothing is found across two.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Lines {
+    text: String,
+    /// Where each line ends (the place of its line break).
+    ends: Vec<u32>,
+}
+
+impl Lines {
+    fn new(lines: impl Iterator<Item = String>) -> Self {
+        let mut all = Self::default();
+        for line in lines {
+            all.text.push_str(&line);
+            all.ends.push(all.text.len() as u32);
+            all.text.push('\n');
+        }
+        all.text.shrink_to_fit();
+        all.ends.shrink_to_fit();
+        all
+    }
+
+    /// Whether each line contains `needle`.
+    fn containing(&self, needle: &Finder<'_>) -> Vec<bool> {
+        let mut found = vec![false; self.ends.len()];
+        let mut lines = self.ends.iter().zip(&mut found);
+        let mut from = 0;
+        while let Some(at) = self
+            .text
+            .as_bytes()
+            .get(from..)
+            .and_then(|rest| needle.find(rest))
+        {
+            let place = from + at;
+            let Some((&end, found)) = lines.find(|(end, _)| **end as usize >= place) else {
+                break;
+            };
+            *found = true;
+            // One match per line is enough.
+            from = end as usize + 1;
+        }
+        found
+    }
+}
+
+/// No name.
+const NO_NAME: u32 = u32::MAX;
+
+/// What a search looks through: every title, and every different artist and album name once.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SearchIndex {
+    titles: Lines,
+    names: Lines,
+    /// The artist, album and album artist of each track, as lines of `names`.
+    tracks: Vec<[u32; 3]>,
+    /// The name and artist of each album.
+    albums: Vec<[u32; 2]>,
+    artists: Vec<u32>,
+}
+
+impl SearchIndex {
+    fn new(
+        tracks: &[Arc<Track>],
+        track_names: &[TrackNames],
+        albums: &[Arc<Album>],
+        artists: &[Arc<Artist>],
+        mut names: Names<'_>,
+    ) -> Self {
+        let mut number = |name: &str| names.number_of_form(comparable(name));
+        let albums = albums
+            .iter()
+            .map(|album| [number(&album.name), number(&album.artist)])
+            .collect();
+        let artists = artists.iter().map(|artist| number(&artist.name)).collect();
+        Self {
+            titles: Lines::new(tracks.iter().map(|track| comparable(&track.title))),
+            tracks: track_names
+                .iter()
+                .map(|names| {
+                    [names.artist, names.album, names.album_artist]
+                        .map(|name| name.unwrap_or(NO_NAME))
+                })
+                .collect(),
+            albums,
+            artists,
+            names: Lines::new(names.forms.into_iter()),
+        }
     }
 }
 
@@ -262,45 +438,7 @@ pub fn build(mut tracks: Vec<Track>) -> Library {
 pub struct SearchResult {
     pub tracks: Vec<Arc<Track>>,
     pub albums: Vec<Arc<Album>>,
-    pub artists: Vec<Artist>,
-}
-
-fn matches(field: Option<&str>, needle: &str) -> bool {
-    field.is_some_and(|text| {
-        if text.is_ascii() {
-            needle.is_ascii() && contains_plain(text.as_bytes(), needle.as_bytes())
-        } else {
-            comparable(text).contains(needle)
-        }
-    })
-}
-
-/// `comparable(text).contains(needle)` for ASCII text, without making a new string: a search
-/// asks this of every name in the library at each letter typed.
-fn contains_plain(text: &[u8], needle: &[u8]) -> bool {
-    // What `char::is_whitespace` says of ASCII; `u8::is_ascii_whitespace` leaves out one.
-    let space = |byte: u8| matches!(byte, b' ' | 0x09..=0x0d);
-    // The bytes of the comparable form from `start` on: lower case, runs of spaces as one.
-    let matches_from = |start: usize| {
-        let mut rest = text.iter().skip(start).copied().peekable();
-        needle.iter().all(|&wanted| {
-            let Some(byte) = rest.next() else {
-                return false;
-            };
-            if !space(byte) {
-                return byte.to_ascii_lowercase() == wanted;
-            }
-            while rest.next_if(|&next| space(next)).is_some() {}
-            // Spaces at the end are not part of the comparable form.
-            wanted == b' ' && rest.peek().is_some()
-        })
-    };
-    let Some(&first) = needle.first() else {
-        return true;
-    };
-    text.iter()
-        .enumerate()
-        .any(|(start, byte)| byte.to_ascii_lowercase() == first && matches_from(start))
+    pub artists: Vec<Arc<Artist>>,
 }
 
 impl Library {
@@ -311,31 +449,35 @@ impl Library {
         if needle.is_empty() {
             return SearchResult::default();
         }
+        let finder = Finder::new(&needle);
+        let titles = self.index.titles.containing(&finder);
+        let names = self.index.names.containing(&finder);
+        let named = |numbers: &[u32]| {
+            numbers
+                .iter()
+                .any(|&number| names.get(number as usize).copied().unwrap_or(false))
+        };
         SearchResult {
             tracks: self
                 .tracks
                 .iter()
-                .filter(|track| {
-                    matches(Some(&track.title), &needle)
-                        || matches(track.artist.as_deref(), &needle)
-                        || matches(track.album.as_deref(), &needle)
-                        || matches(track.album_artist.as_deref(), &needle)
-                })
-                .cloned()
+                .zip(titles.iter().zip(&self.index.tracks))
+                .filter(|(_, (title, numbers))| **title || named(*numbers))
+                .map(|(track, _)| Arc::clone(track))
                 .collect(),
             albums: self
                 .albums
                 .iter()
-                .filter(|album| {
-                    matches(Some(&album.name), &needle) || matches(Some(&album.artist), &needle)
-                })
-                .cloned()
+                .zip(&self.index.albums)
+                .filter(|(_, numbers)| named(*numbers))
+                .map(|(album, _)| Arc::clone(album))
                 .collect(),
             artists: self
                 .artists
                 .iter()
-                .filter(|artist| matches(Some(&artist.name), &needle))
-                .cloned()
+                .zip(&self.index.artists)
+                .filter(|(_, number)| named(std::slice::from_ref(*number)))
+                .map(|(artist, _)| Arc::clone(artist))
                 .collect(),
         }
     }
@@ -346,7 +488,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn plain_text_is_searched_like_any_other() {
+    fn all_lines_are_searched_in_one_go() {
         let texts = [
             "",
             " ",
@@ -358,6 +500,8 @@ mod tests {
             "x ",
             " x",
             "a  b  c",
+            "ÉCHO  Park",
+            "Echo",
         ];
         let needles = [
             "daft",
@@ -373,18 +517,21 @@ mod tests {
             "a b c",
             "b c",
             "c",
+            "écho park",
+            "écho",
         ];
-        for text in texts {
-            for needle in needles {
-                assert_eq!(
-                    matches(Some(text), needle),
-                    comparable(text).contains(needle),
-                    "{needle:?} in {text:?}"
-                );
-            }
+        let lines = Lines::new(texts.iter().map(|text| comparable(text)));
+        for needle in needles {
+            let expected: Vec<bool> = texts
+                .iter()
+                .map(|text| comparable(text).contains(needle))
+                .collect();
+            assert_eq!(
+                lines.containing(&Finder::new(needle)),
+                expected,
+                "{needle:?}"
+            );
         }
-        assert!(!matches(Some("Echo"), "écho"));
-        assert!(matches(Some("ÉCHO  Park"), "écho park"));
     }
     use crate::library::{FileInfo, track_from};
     use std::path::Path;

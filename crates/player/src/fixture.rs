@@ -561,7 +561,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let summary = write_library(dir.path(), false).unwrap();
         let files = scan(dir.path(), &TagCache::new(1000)).unwrap();
-        let (tracks, skipped) = tracks_and_skipped(files);
+        let (tracks, skipped) = tracks_and_skipped(&files);
         assert_eq!(tracks.len(), summary.tracks);
         assert_eq!(skipped.len(), summary.broken);
         let library = grouping::build(tracks);

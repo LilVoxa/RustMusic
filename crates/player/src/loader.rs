@@ -1,16 +1,16 @@
 //! Scanning the music folder on a background thread, with progress, using the shared library
 //! code (walk, tags, grouping) and the library cache file.
 
-use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
+use rustmusic_core::error::AppError;
 use rustmusic_core::grouping::{self, Library};
-use rustmusic_core::library::{self, ScannedFile, TagCache};
+use rustmusic_core::library::{self, ScannedFile, Step, TagCache};
 use rustmusic_core::models::Skipped;
 
 use crate::audio::Repaint;
@@ -18,6 +18,11 @@ use crate::library_cache;
 
 /// Shortest time between two progress messages.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+/// When the files read so far are shown for the first time, while there is no library yet.
+#[cfg(not(test))]
+const FIRST_PART_AFTER: Duration = Duration::from_millis(400);
+#[cfg(test)]
+const FIRST_PART_AFTER: Duration = Duration::ZERO;
 
 /// A scanned library.
 #[derive(Debug, Clone, Default)]
@@ -27,24 +32,16 @@ pub struct LoadedLibrary {
     pub library: Library,
     /// Files with an audio extension that could not be read.
     pub skipped: Vec<Skipped>,
-    /// When each file was last modified, by track path (as in [`rustmusic_core::models::Track::path`]),
-    /// for the "recently added" views. Files whose time is unknown are missing.
-    pub modified: HashMap<String, SystemTime>,
 }
 
 impl LoadedLibrary {
     /// Groups scanned files.
-    pub fn from_files(root: PathBuf, files: Vec<ScannedFile>) -> Self {
-        let modified = files
-            .iter()
-            .filter_map(|file| Some((library::display_path(&file.path), file.modified?)))
-            .collect();
+    pub fn from_files<'a>(root: PathBuf, files: impl IntoIterator<Item = &'a ScannedFile>) -> Self {
         let (tracks, skipped) = library::tracks_and_skipped(files);
         Self {
             root,
             library: grouping::build(tracks),
             skipped,
-            modified,
         }
     }
 }
@@ -54,6 +51,8 @@ impl LoadedLibrary {
 pub enum LoaderEvent {
     /// The library as saved in the cache file, shown while the folder is checked.
     Cached(LoadedLibrary),
+    /// The files read so far of a folder never scanned before, shown while the scan goes on.
+    Partial(LoadedLibrary),
     /// `done` of `total` files read.
     Progress { done: usize, total: usize },
     /// The scan is complete.
@@ -145,6 +144,7 @@ impl Job {
     }
 
     fn run(self) {
+        let started = Instant::now();
         let root = match check_folder(&self.root) {
             Ok(root) => root,
             Err(message) => {
@@ -153,8 +153,14 @@ impl Job {
             }
         };
 
+        // The folder is walked while the saved library is read and shown.
+        let walk = {
+            let root = root.clone();
+            std::thread::spawn(move || library::find_files(&root))
+        };
         let parsed_before = self.tags.parse_count();
         let mut in_file = 0;
+        let mut cached = None;
         if let Some(cache_file) = &self.cache_file
             && self.tags.is_empty()
         {
@@ -169,11 +175,10 @@ impl Job {
                         info: entry.info.clone(),
                     })
                     .collect();
-                files.sort_by(|a, b| a.path.cmp(&b.path));
-                self.send(LoaderEvent::Cached(LoadedLibrary::from_files(
-                    root.clone(),
-                    files,
-                )));
+                files.sort_by(|a, b| a.path.as_os_str().cmp(b.path.as_os_str()));
+                let loaded = LoadedLibrary::from_files(root.clone(), &files);
+                cached = Some(loaded.clone());
+                self.send(LoaderEvent::Cached(loaded));
             }
             in_file = saved.len();
             self.tags.insert_entries(saved);
@@ -182,20 +187,8 @@ impl Job {
             return;
         }
 
-        let mut last_progress: Option<Instant> = None;
-        let scanned = library::scan_with_progress(&root, &self.tags, |done, total| {
-            if self.cancelled() {
-                return ControlFlow::Break(());
-            }
-            let due = last_progress.is_none_or(|last| last.elapsed() >= PROGRESS_INTERVAL);
-            if due || done == total {
-                last_progress = Some(Instant::now());
-                self.send(LoaderEvent::Progress { done, total });
-            }
-            ControlFlow::Continue(())
-        });
-        let files = match scanned {
-            Ok(files) => files,
+        let found = match walk.join().unwrap_or(Err(AppError::Internal)) {
+            Ok(found) => found,
             Err(error) => {
                 log::warn!("cannot scan {}: {error}", root.display());
                 self.send(LoaderEvent::Failed(format!(
@@ -205,6 +198,31 @@ impl Job {
                 return;
             }
         };
+        let mut last_progress: Option<Instant> = None;
+        // Only while the page is empty: a library on screen is replaced once, at the end.
+        let mut next_part =
+            (self.show_cached && cached.is_none()).then(|| Instant::now() + FIRST_PART_AFTER);
+        let files = library::read_files(found, &self.tags, |step: Step<'_>| {
+            if self.cancelled() {
+                return ControlFlow::Break(());
+            }
+            let (done, total) = (step.done, step.total);
+            let now = Instant::now();
+            if done < total && next_part.is_some_and(|at| now >= at) {
+                let part = LoadedLibrary::from_files(root.clone(), step.files());
+                self.send(LoaderEvent::Partial(part));
+                // Each part is larger than the last: they come further and further apart, so
+                // that showing them never takes much of the scan.
+                let wait = (started.elapsed() / 2).max(now.elapsed() * 10);
+                next_part = Some(Instant::now() + wait);
+            }
+            let due = last_progress.is_none_or(|last| last.elapsed() >= PROGRESS_INTERVAL);
+            if due || done == total {
+                last_progress = Some(Instant::now());
+                self.send(LoaderEvent::Progress { done, total });
+            }
+            ControlFlow::Continue(())
+        });
         if self.cancelled() {
             return;
         }
@@ -225,7 +243,10 @@ impl Job {
                 ),
             }
         }
-        let loaded = LoadedLibrary::from_files(root, files);
+        let loaded = match cached {
+            Some(cached) if unchanged => cached,
+            _ => LoadedLibrary::from_files(root, &files),
+        };
         log::info!(
             "scan finished: {} tracks, {} albums, {} files skipped",
             loaded.library.tracks.len(),
@@ -295,6 +316,15 @@ mod tests {
         let Some(LoaderEvent::Finished(loaded)) = events.last() else {
             panic!("{events:?}");
         };
+        // What was read first shows while the rest is read.
+        let part = events.iter().find_map(|event| match event {
+            LoaderEvent::Partial(part) => Some(part.library.tracks.len()),
+            _ => None,
+        });
+        assert!(
+            part.is_some_and(|tracks| tracks < summary.tracks),
+            "{part:?}"
+        );
         assert_eq!(loaded.library.tracks.len(), summary.tracks);
         assert_eq!(loaded.skipped.len(), summary.broken);
         assert!(cache_file.exists());
@@ -313,6 +343,16 @@ mod tests {
             panic!("{events:?}");
         };
         assert_eq!(cached.library.tracks.len(), summary.tracks);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, LoaderEvent::Partial(_))),
+            "a library on screen is not replaced by a part of it"
+        );
+        let Some(LoaderEvent::Finished(again)) = events.last() else {
+            panic!("{events:?}");
+        };
+        assert_eq!(again.library, loaded.library);
         assert_eq!(tags.parse_count(), 0);
     }
 

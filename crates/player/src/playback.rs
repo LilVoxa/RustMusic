@@ -806,7 +806,7 @@ mod tests {
         playback
             .queue()
             .upcoming()
-            .map(|track| track.title.clone())
+            .map(|track| track.title.to_string())
             .collect()
     }
 
@@ -943,7 +943,10 @@ mod tests {
             assert_eq!(calls(&log).len(), 1);
 
             let removed = playback.remove_upcoming(1).unwrap();
-            assert_eq!(Some(&removed.title), before.get(1));
+            assert_eq!(
+                Some(removed.title.as_str()),
+                before.get(1).map(String::as_str)
+            );
             playback.play_upcoming_next(2);
             let next = upcoming_titles(&playback);
             assert_eq!(next.first(), before.get(3), "{shuffle}");

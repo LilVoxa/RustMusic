@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rodio::Source;
 
@@ -22,6 +22,8 @@ pub type Repaint = Arc<dyn Fn() + Send + Sync>;
 
 /// How often the audio thread publishes the position while nothing else happens.
 const POSITION_INTERVAL: Duration = Duration::from_millis(100);
+/// How long the sound device stays open while nothing sounds.
+const DEVICE_KEPT: Duration = Duration::from_secs(10);
 
 const OPENING: u8 = 0;
 const READY: u8 = 1;
@@ -205,64 +207,153 @@ impl Drop for RodioOutput {
     }
 }
 
+/// A file that was started.
+struct Started {
+    path: PathBuf,
+    generation: u64,
+    player: rodio::Player,
+    /// Where in the file the player began; it counts from there.
+    offset: Duration,
+}
+
+impl Started {
+    fn position(&self) -> Duration {
+        self.offset + self.player.get_pos()
+    }
+}
+
+/// A paused file whose device was let go: where to go on from.
+struct Parked {
+    path: PathBuf,
+    generation: u64,
+    position: Duration,
+}
+
+/// Starts `path` at `position`; a file that cannot be decoded is reported as an event.
+fn start_file(
+    sink: &rodio::MixerDeviceSink,
+    parked: Parked,
+    volume: f32,
+    shared: &Arc<Shared>,
+    repaint: &Repaint,
+) -> Option<Started> {
+    let Parked {
+        path,
+        generation,
+        position,
+    } = parked;
+    let mut decoder = match open_decoder(&path) {
+        Ok(decoder) => decoder,
+        Err(reason) => {
+            shared.push(generation, OutputEvent::Failed(reason));
+            repaint();
+            return None;
+        }
+    };
+    let mut offset = Duration::ZERO;
+    if !position.is_zero() {
+        match decoder.try_seek(position) {
+            Ok(()) => offset = position,
+            Err(error) => log::warn!("cannot go on from {position:?}: {error}"),
+        }
+    }
+    let player = rodio::Player::connect_new(sink.mixer());
+    player.set_volume(volume);
+    player.append(decoder);
+    let events = Arc::clone(shared);
+    let repaint = Arc::clone(repaint);
+    player.append(rodio::source::EmptyCallback::new(Box::new(move || {
+        events.push(generation, OutputEvent::Finished);
+        repaint();
+    })));
+    Some(Started {
+        path,
+        generation,
+        player,
+        offset,
+    })
+}
+
 fn audio_thread(commands: &Receiver<Command>, shared: &Arc<Shared>, repaint: &Repaint) {
     // The thread stays even without a device, and looks again when asked to (headphones
     // plugged in later) or when something is started.
     let mut device = open_device(shared, repaint);
-    let mut player: Option<rodio::Player> = None;
+    let mut started: Option<Started> = None;
+    let mut parked: Option<Parked> = None;
     let mut volume = 1.0;
+    // Since when nothing sounds.
+    let mut silent_since = Instant::now();
     loop {
-        match commands.recv_timeout(POSITION_INTERVAL) {
+        let sounds = started
+            .as_ref()
+            .is_some_and(|file| !file.player.is_paused() && !file.player.empty());
+        if sounds {
+            silent_since = Instant::now();
+        }
+        let command = if sounds {
+            commands.recv_timeout(POSITION_INTERVAL)
+        } else if device.is_some() {
+            commands.recv_timeout(DEVICE_KEPT.saturating_sub(silent_since.elapsed()))
+        } else {
+            commands.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        };
+        match command {
             Ok(Command::Start { path, generation }) => {
                 // Dropping the previous player stops it.
-                player = None;
+                started = None;
+                parked = None;
                 if device.is_none() {
                     device = open_device(shared, repaint);
                 }
-                let Some(sink) = &device else {
-                    continue;
-                };
-                match open_decoder(&path) {
-                    Ok(decoder) => {
-                        let new_player = rodio::Player::connect_new(sink.mixer());
-                        new_player.set_volume(volume);
-                        new_player.append(decoder);
-                        let events = Arc::clone(shared);
-                        let repaint = Arc::clone(repaint);
-                        new_player.append(rodio::source::EmptyCallback::new(Box::new(move || {
-                            events.push(generation, OutputEvent::Finished);
-                            repaint();
-                        })));
-                        player = Some(new_player);
-                    }
-                    Err(reason) => {
-                        shared.push(generation, OutputEvent::Failed(reason));
-                        repaint();
-                    }
+                if let Some(sink) = &device {
+                    let file = Parked {
+                        path,
+                        generation,
+                        position: Duration::ZERO,
+                    };
+                    started = start_file(sink, file, volume, shared, repaint);
                 }
             }
             Ok(Command::Pause) => {
-                if let Some(player) = &player {
-                    player.pause();
+                if let Some(file) = &started {
+                    file.player.pause();
                 }
             }
             Ok(Command::Resume) => {
-                if let Some(player) = &player {
-                    player.play();
+                if let Some(file) = &started {
+                    file.player.play();
+                } else if parked.is_some() {
+                    if device.is_none() {
+                        device = open_device(shared, repaint);
+                    }
+                    // Without a device the file stays parked, for the next try.
+                    if let Some(sink) = &device
+                        && let Some(file) = parked.take()
+                    {
+                        started = start_file(sink, file, volume, shared, repaint);
+                    }
                 }
             }
-            Ok(Command::Stop) => player = None,
+            Ok(Command::Stop) => {
+                started = None;
+                parked = None;
+            }
             Ok(Command::Seek(position)) => {
-                if let Some(player) = &player
-                    && let Err(error) = player.try_seek(position)
-                {
-                    log::warn!("cannot seek: {error}");
+                if let Some(file) = &mut parked {
+                    file.position = position;
+                } else if let Some(file) = &mut started {
+                    if let Err(error) = file.player.try_seek(position) {
+                        log::warn!("cannot seek: {error}");
+                    }
+                    // The player now counts from the start of the file (also when it could not
+                    // seek: it takes the place asked for either way).
+                    file.offset = Duration::ZERO;
                 }
             }
             Ok(Command::Volume(level)) => {
                 volume = level;
-                if let Some(player) = &player {
-                    player.set_volume(level);
+                if let Some(file) = &started {
+                    file.player.set_volume(level);
                 }
             }
             Ok(Command::Reconnect) => {
@@ -271,10 +362,24 @@ fn audio_thread(commands: &Receiver<Command>, shared: &Arc<Shared>, repaint: &Re
                 }
             }
             Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
-            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Timeout) => {
+                if !sounds && silent_since.elapsed() >= DEVICE_KEPT {
+                    // An open device asks for sound a hundred times a second, also for silence.
+                    if let Some(file) = started.take()
+                        && !file.player.empty()
+                    {
+                        parked = Some(Parked {
+                            position: file.position(),
+                            path: file.path,
+                            generation: file.generation,
+                        });
+                    }
+                    device = None;
+                }
+            }
         }
-        if let Some(player) = &player {
-            let ms = u64::try_from(player.get_pos().as_millis()).unwrap_or(u64::MAX);
+        if let Some(file) = &started {
+            let ms = u64::try_from(file.position().as_millis()).unwrap_or(u64::MAX);
             shared.position_ms.store(ms, Ordering::Relaxed);
         }
     }
@@ -347,6 +452,35 @@ mod tests {
             "about half a second is left: {}",
             rest.samples
         );
+    }
+
+    /// Needs a sound device (it plays silence): `cargo test -p rustmusic --lib
+    /// a_long_pause -- --ignored`.
+    #[test]
+    #[ignore = "needs a sound device and takes 13 seconds"]
+    fn a_long_pause_lets_go_of_the_device_and_goes_on_where_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tone.wav");
+        write_tone(&path, 8000, 60);
+        let mut output = RodioOutput::open(Arc::new(|| {}));
+        output.start(&path);
+        output.set_volume(0.0);
+        output.seek(Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(1000));
+        output.pause();
+        std::thread::sleep(DEVICE_KEPT + Duration::from_millis(700));
+        let paused = output.position();
+        assert!(
+            (20_500..=21_500).contains(&paused.as_millis()),
+            "{paused:?}"
+        );
+        output.resume();
+        std::thread::sleep(Duration::from_millis(1000));
+        let later = output.position();
+        assert!(later > paused, "{later:?} after {paused:?}");
+        assert!(later < paused + Duration::from_millis(1500), "{later:?}");
+        assert!(output.is_available());
+        assert_eq!(output.poll_event(), None);
     }
 
     #[test]

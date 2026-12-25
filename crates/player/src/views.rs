@@ -181,7 +181,7 @@ mod tests {
     }
 
     fn titles(tracks: &[Track], order: &[usize]) -> Vec<String> {
-        order.iter().map(|&i| tracks[i].title.clone()).collect()
+        order.iter().map(|&i| tracks[i].title.to_string()).collect()
     }
 
     #[test]
@@ -266,9 +266,9 @@ mod tests {
     fn the_shown_artist_falls_back_to_the_album_artist() {
         let mut t = track("/m/a.mp3", "t", "", "Album", 1, 1);
         assert_eq!(track_artist(&t), "");
-        t.album_artist = Some("Band".to_owned());
+        t.album_artist = Some("Band".into());
         assert_eq!(track_artist(&t), "Band");
-        t.artist = Some("Singer".to_owned());
+        t.artist = Some("Singer".into());
         assert_eq!(track_artist(&t), "Singer");
     }
 }

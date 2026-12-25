@@ -19,8 +19,12 @@ numbers cover.
 
 ### Changed
 
-- The first scan of a music folder reads several files at once: 10,000 new songs in 9 seconds
-  instead of 47 on the test PC. Later scans, and each search, are faster too.
+- The first scan of a music folder reads several files at once: 10,000 new songs in 5.5 seconds
+  instead of 47 on the test PC. The first songs show after half a second, while the rest is read.
+- Checking 10,000 songs at the next start takes 0.07 seconds, and a search of them 0.0002.
+- The library takes a third less memory: each artist, album and genre name is held once.
+- The sound device is let go when nothing has played for 10 seconds, so that a paused player uses
+  next to no processor time. While another program is in front, the window is drawn less often.
 - Flacora's extensions are installed several at once, and only the part made for your system.
 - While music plays, only the position is saved every few seconds, not the whole queue.
 - Flacora: a track that is already in the queue is not queued a second time, and long playlists are

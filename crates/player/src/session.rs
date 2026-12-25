@@ -56,7 +56,7 @@ pub fn save_position(queue_file: &Path, playback: &Playback) -> io::Result<()> {
         return Ok(());
     };
     let position = SavedPosition {
-        track: track.path.clone(),
+        track: track.path.to_string(),
         elapsed_ms: millis(playback.position()),
     };
     let text = serde_json::to_string(&position).map_err(io::Error::other)?;
@@ -86,7 +86,7 @@ impl SavedQueue {
             Duration::ZERO
         };
         Self {
-            tracks: items.iter().map(|track| track.path.clone()).collect(),
+            tracks: items.iter().map(|track| track.path.to_string()).collect(),
             order: order.to_vec(),
             position,
             elapsed_ms: millis(elapsed),
@@ -271,7 +271,10 @@ mod tests {
 
     fn saved(names: &[&str], order: &[usize], position: Option<usize>) -> SavedQueue {
         SavedQueue {
-            tracks: names.iter().map(|name| track(name).path).collect(),
+            tracks: names
+                .iter()
+                .map(|name| track(name).path.to_string())
+                .collect(),
             order: order.to_vec(),
             position,
             elapsed_ms: 61_500,
@@ -288,7 +291,7 @@ mod tests {
         restored
             .order
             .iter()
-            .map(|&index| restored.tracks[index].title.clone())
+            .map(|&index| restored.tracks[index].title.to_string())
             .collect()
     }
 
@@ -387,7 +390,7 @@ mod tests {
         queue.save(&path).unwrap();
         let write = |name: &str| {
             let position = SavedPosition {
-                track: track(name).path,
+                track: track(name).path.to_string(),
                 elapsed_ms: 90_000,
             };
             fs::write(

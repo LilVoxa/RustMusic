@@ -149,8 +149,12 @@ fn track_cover_request(track: &Track) -> CoverRequest {
     CoverRequest {
         key: track_cover_key(track),
         file: Path::new(&track.path).to_path_buf(),
-        artist: track.album_artist.clone().or_else(|| track.artist.clone()),
-        album: track.album.clone(),
+        artist: track
+            .album_artist
+            .as_ref()
+            .or(track.artist.as_ref())
+            .map(ToString::to_string),
+        album: track.album.as_ref().map(ToString::to_string),
     }
 }
 

@@ -4,8 +4,11 @@
 //! server writes their JSON itself and adds the addresses of its routes.
 
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use serde::Serialize;
+
+use crate::text::{Id, Text};
 
 /// One audio file with its tags and audio properties.
 ///
@@ -13,23 +16,25 @@ use serde::Serialize;
 /// its extension. Audio properties are `null` when the file does not say.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Track {
-    pub id: String,
-    pub path: String,
-    pub title: String,
-    pub artist: Option<String>,
-    pub album: Option<String>,
-    pub album_artist: Option<String>,
+    pub id: Id,
+    pub path: Text,
+    pub title: Text,
+    pub artist: Option<Text>,
+    pub album: Option<Text>,
+    pub album_artist: Option<Text>,
     pub track_number: Option<u32>,
     pub disc_number: Option<u32>,
     pub year: Option<u32>,
-    pub genre: Option<String>,
+    pub genre: Option<Text>,
     pub duration_ms: Option<u64>,
     pub bitrate_kbps: Option<u32>,
     pub sample_rate_hz: Option<u32>,
     pub channels: Option<u8>,
     /// Lower-case file extension, such as `flac`.
-    pub format: String,
+    pub format: Text,
     pub size_bytes: u64,
+    /// When the file was last modified, when the system says.
+    pub modified: Option<SystemTime>,
 }
 
 /// An album: tracks sharing an album name and album artist.

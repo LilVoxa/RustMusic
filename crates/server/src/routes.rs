@@ -231,11 +231,11 @@ impl Serialize for ArtistJson<'_> {
 }
 
 /// A list of artists as answered.
-struct ArtistsJson<'a>(&'a [Artist]);
+struct ArtistsJson<'a>(&'a [Arc<Artist>]);
 
 impl Serialize for ArtistsJson<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.0.iter().map(ArtistJson))
+        serializer.collect_seq(self.0.iter().map(|artist| ArtistJson(artist)))
     }
 }
 
@@ -491,7 +491,7 @@ async fn load_library(
         let folder = library::resolve(&raw, shared.library_root.as_deref(), Expect::Folder)?;
         let files = library::scan(&folder, &shared.tags)?;
         // Not `tracks`: that name is the route's service in this module.
-        let (scanned, skipped) = library::tracks_and_skipped(files);
+        let (scanned, skipped) = library::tracks_and_skipped(&files);
         Ok((grouping::build(scanned), skipped))
     })
     .await?;
