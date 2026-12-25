@@ -473,8 +473,9 @@ where
 pub struct Step<'a> {
     pub done: usize,
     pub total: usize,
-    /// Whether the first and the last file of every folder have been read, and nothing else:
-    /// the moment when [`Self::preview`] says most for the least reading.
+    /// Whether this step read the last of the first and last files of the folders: the moment
+    /// when [`Self::preview`] says most for the least reading. Files are read at once, so a few
+    /// others may have been read by then.
     pub folders_known: bool,
     /// A place for every file, in path order, filled once the file has been read.
     files: &'a [Option<ScannedFile>],
@@ -570,9 +571,9 @@ fn numbered_title(stem: &str) -> (Option<u32>, &str) {
     }
 }
 
-/// Puts the first and the last file of each folder first, and says how many those are. The
+/// Puts the first and the last file of each folder first, and says which places those have. The
 /// files are in path order.
-fn edges_first(files: &mut [(usize, FoundFile)]) -> usize {
+fn edges_first(files: &mut [(usize, FoundFile)]) -> HashSet<usize> {
     let mut last: HashMap<PathBuf, usize> = HashMap::new();
     let mut edges = HashSet::new();
     for (index, file) in files.iter() {
@@ -586,7 +587,7 @@ fn edges_first(files: &mut [(usize, FoundFile)]) -> usize {
     }
     edges.extend(last.into_values());
     files.sort_by_key(|(index, _)| !edges.contains(index));
-    edges.len()
+    edges
 }
 
 /// The information of the files found by [`find_files`], from the cache or read from the file,
@@ -636,7 +637,7 @@ where
             }
         });
     }
-    let edges = edges_first(&mut unknown);
+    let mut edges_left = edges_first(&mut unknown);
     for _ in unknown.len()..total {
         done += 1;
         if step(done, false, &read, &unknown) {
@@ -644,7 +645,6 @@ where
         }
     }
 
-    let known_files = done;
     let readers = thread::available_parallelism()
         .map_or(1, usize::from)
         .saturating_mul(2)
@@ -671,7 +671,8 @@ where
                 *slot = file;
             }
             done += 1;
-            let folders_known = done == known_files + edges;
+            // By place and not by count: any reader may be done before another.
+            let folders_known = edges_left.remove(&index) && edges_left.is_empty();
             if step(done, folders_known, &read, &unknown) {
                 break;
             }
@@ -1198,11 +1199,28 @@ mod tests {
                 &format!("Album {number}"),
             );
         }
+        let is_edge = |file: &ScannedFile| {
+            let name = file.path.file_name().unwrap().to_str().unwrap();
+            name.starts_with("01") || name.starts_with("09")
+        };
         let mut previews = Vec::new();
         let found = find_files(dir.path()).unwrap();
         let files = read_files(found, &TagCache::new(100), |step| {
-            if step.done == 0 || step.folders_known {
-                previews.push((step.done, step.preview()));
+            if step.done == 0 {
+                previews.push((0, step.preview()));
+            } else if step.folders_known {
+                // Which other files were read by now depends on the readers: as if none was.
+                let edges: Vec<_> = step
+                    .files
+                    .iter()
+                    .map(|file| file.clone().filter(is_edge))
+                    .collect();
+                let read = edges.iter().flatten().count();
+                let step = Step {
+                    files: &edges,
+                    ..step
+                };
+                previews.push((read, step.preview()));
             }
             ControlFlow::Continue(())
         });
