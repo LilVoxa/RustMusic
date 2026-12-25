@@ -48,6 +48,7 @@ pub mod selftest;
 pub mod session;
 pub mod settings;
 pub mod sidebar;
+pub mod sound;
 pub mod tabs;
 pub mod testing;
 pub mod theme;

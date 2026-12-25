@@ -2,7 +2,7 @@
 //!
 //! Everything here is blocking filesystem work; callers run it on a blocking thread.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::ops::ControlFlow;
@@ -473,8 +473,13 @@ where
 pub struct Step<'a> {
     pub done: usize,
     pub total: usize,
+    /// Whether the first and the last file of every folder have been read, and nothing else:
+    /// the moment when [`Self::preview`] says most for the least reading.
+    pub folders_known: bool,
     /// A place for every file, in path order, filled once the file has been read.
     files: &'a [Option<ScannedFile>],
+    /// The files that were not known, with their places; those read are here too.
+    unknown: &'a [(usize, FoundFile)],
 }
 
 impl Step<'_> {
@@ -482,6 +487,106 @@ impl Step<'_> {
     pub fn files(&self) -> impl Iterator<Item = &ScannedFile> {
         self.files.iter().flatten()
     }
+
+    /// Every file, in no particular order: what was read, and a guess for each file still to
+    /// be read. The guess is the name of the file, with the album and the artist of its folder
+    /// when all that was read of the folder has the same ones.
+    pub fn preview(&self) -> Vec<ScannedFile> {
+        let mut folders: HashMap<&Path, FileInfo> = HashMap::new();
+        for file in self.files() {
+            let (Some(folder), Ok(info)) = (file.path.parent(), &file.info) else {
+                continue;
+            };
+            folders
+                .entry(folder)
+                .and_modify(|known| keep_common(known, info))
+                .or_insert_with(|| FileInfo::clone(info));
+        }
+        let guesses = self
+            .unknown
+            .iter()
+            .filter(|(index, _)| self.files.get(*index).is_some_and(Option::is_none))
+            .map(|(_, file)| {
+                let known = file.path.parent().and_then(|folder| folders.get(folder));
+                ScannedFile {
+                    path: file.path.clone(),
+                    size: file.size,
+                    modified: file.modified,
+                    info: Ok(Arc::new(guess(&file.path, known))),
+                }
+            });
+        self.files().cloned().chain(guesses).collect()
+    }
+}
+
+/// Forgets what is not the same in both, as far as [`guess`] uses it.
+fn keep_common(known: &mut FileInfo, other: &FileInfo) {
+    fn keep<T: PartialEq>(known: &mut Option<T>, other: &Option<T>) {
+        if known != other {
+            *known = None;
+        }
+    }
+    keep(&mut known.album, &other.album);
+    keep(&mut known.album_artist, &other.album_artist);
+    keep(&mut known.artist, &other.artist);
+    keep(&mut known.year, &other.year);
+    keep(&mut known.genre, &other.genre);
+}
+
+/// What a file that was not read yet probably holds, from its name and its folder.
+fn guess(path: &Path, folder: Option<&FileInfo>) -> FileInfo {
+    let stem = file_stem(path);
+    let (track_number, title) = numbered_title(&stem);
+    let mut info = FileInfo {
+        title: Some(title.to_owned()),
+        track_number,
+        ..FileInfo::default()
+    };
+    // Without one album for the folder, its files have nothing to do with each other.
+    if let Some(folder) = folder.filter(|folder| folder.album.is_some()) {
+        info.album.clone_from(&folder.album);
+        info.album_artist.clone_from(&folder.album_artist);
+        info.artist.clone_from(&folder.artist);
+        info.year = folder.year;
+        info.genre.clone_from(&folder.genre);
+    }
+    info
+}
+
+/// The track number and the title in a file name such as `03 - Digital Love`.
+fn numbered_title(stem: &str) -> (Option<u32>, &str) {
+    let title = stem.trim_start_matches(|c: char| c.is_ascii_digit());
+    let digits = stem.len() - title.len();
+    let rest = title.trim_start_matches([' ', '-', '.', '_', ')']);
+    let number = stem
+        .get(..digits)
+        .filter(|digits| (2..=3).contains(&digits.len()))
+        .and_then(|digits| digits.parse().ok())
+        .filter(|number| *number > 0);
+    match number {
+        Some(number) if rest.is_empty() => (Some(number), stem),
+        Some(number) if rest.len() < title.len() => (Some(number), rest),
+        _ => (None, stem),
+    }
+}
+
+/// Puts the first and the last file of each folder first, and says how many those are. The
+/// files are in path order.
+fn edges_first(files: &mut [(usize, FoundFile)]) -> usize {
+    let mut last: HashMap<PathBuf, usize> = HashMap::new();
+    let mut edges = HashSet::new();
+    for (index, file) in files.iter() {
+        let folder = file.path.parent().unwrap_or(&file.path);
+        if let Some(place) = last.get_mut(folder) {
+            *place = *index;
+        } else {
+            edges.insert(*index);
+            last.insert(folder.to_path_buf(), *index);
+        }
+    }
+    edges.extend(last.into_values());
+    files.sort_by_key(|(index, _)| !edges.contains(index));
+    edges.len()
 }
 
 /// The information of the files found by [`find_files`], from the cache or read from the file,
@@ -496,10 +601,20 @@ where
     let total = found.len();
     let mut read: Vec<Option<ScannedFile>> = Vec::new();
     let mut done = 0;
-    let mut step = |done: usize, files: &[Option<ScannedFile>]| {
-        progress(Step { done, total, files }).is_break()
+    let mut step = |done: usize,
+                    folders_known: bool,
+                    files: &[Option<ScannedFile>],
+                    unknown: &[(usize, FoundFile)]| {
+        progress(Step {
+            done,
+            total,
+            folders_known,
+            files,
+            unknown,
+        })
+        .is_break()
     };
-    if step(done, &read) {
+    if step(done, false, &read, &[]) {
         return Vec::new();
     }
 
@@ -516,18 +631,20 @@ where
                 info,
             }),
             None => {
-                unknown.push((index, file.path));
+                unknown.push((index, file));
                 None
             }
         });
     }
+    let edges = edges_first(&mut unknown);
     for _ in unknown.len()..total {
         done += 1;
-        if step(done, &read) {
+        if step(done, false, &read, &unknown) {
             return read.into_iter().flatten().take(done).collect();
         }
     }
 
+    let known_files = done;
     let readers = thread::available_parallelism()
         .map_or(1, usize::from)
         .saturating_mul(2)
@@ -539,9 +656,9 @@ where
         for _ in 0..readers {
             let (sender, next, unknown) = (sender.clone(), &next, &unknown);
             scope.spawn(move || {
-                while let Some((index, path)) = unknown.get(next.fetch_add(1, Ordering::Relaxed)) {
+                while let Some((index, file)) = unknown.get(next.fetch_add(1, Ordering::Relaxed)) {
                     // Nobody listens any more once the scan is stopped.
-                    if sender.send((*index, scan_file(path, cache))).is_err() {
+                    if sender.send((*index, scan_file(&file.path, cache))).is_err() {
                         return;
                     }
                 }
@@ -554,7 +671,8 @@ where
                 *slot = file;
             }
             done += 1;
-            if step(done, &read) {
+            let folders_known = done == known_files + edges;
+            if step(done, folders_known, &read, &unknown) {
                 break;
             }
         }
@@ -1040,6 +1158,85 @@ mod tests {
         })
         .unwrap();
         assert_eq!(files.len(), 2, "stopped after the second file");
+    }
+
+    #[test]
+    fn file_names_give_a_number_and_a_title() {
+        for (stem, number, title) in [
+            ("03 - Digital Love", Some(3), "Digital Love"),
+            ("12.Song", Some(12), "Song"),
+            ("101 Song", Some(101), "Song"),
+            ("07", Some(7), "07"),
+            ("7 rings", None, "7 rings"),
+            ("1999", None, "1999"),
+            ("50Cent", None, "50Cent"),
+            ("00 - Intro", None, "00 - Intro"),
+            ("Été", None, "Été"),
+        ] {
+            assert_eq!(numbered_title(stem), (number, title), "{stem}");
+        }
+    }
+
+    #[test]
+    fn a_scan_can_show_every_file_before_it_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |folder: &str, name: &str, album: &str| {
+            let folder = dir.path().join(folder);
+            fs::create_dir_all(&folder).unwrap();
+            let path = folder.join(name);
+            write_wav(&path, None);
+            let mut tag = Tag::new(TagType::RiffInfo);
+            tag.set_title(format!("Title of {name}"));
+            tag.set_album(album.to_owned());
+            tag.save_to_path(&path, WriteOptions::default()).unwrap();
+        };
+        for number in 1..=9 {
+            write("one", &format!("0{number} - One.wav"), "First Album");
+            write(
+                "mixed",
+                &format!("0{number} - Mix.wav"),
+                &format!("Album {number}"),
+            );
+        }
+        let mut previews = Vec::new();
+        let found = find_files(dir.path()).unwrap();
+        let files = read_files(found, &TagCache::new(100), |step| {
+            if step.done == 0 || step.folders_known {
+                previews.push((step.done, step.preview()));
+            }
+            ControlFlow::Continue(())
+        });
+        assert_eq!(files.len(), 18);
+        assert!(files.is_sorted_by_key(|file| file.path.as_os_str().to_owned()));
+        let [(0, nothing), (4, known)] = &previews[..] else {
+            panic!(
+                "{:?}",
+                previews.iter().map(|(done, _)| done).collect::<Vec<_>>()
+            );
+        };
+        assert!(
+            nothing.is_empty(),
+            "what is there is told after the first step"
+        );
+        assert_eq!(known.len(), 18);
+        let (tracks, _) = tracks_and_skipped(known);
+        let of = |end: &str| {
+            let track = tracks
+                .iter()
+                .find(|track| track.path.replace('\\', "/").ends_with(end));
+            let track = track.unwrap();
+            (
+                track.title.to_string(),
+                track.album.as_deref().map(str::to_owned),
+            )
+        };
+        let first = Some("First Album".to_owned());
+        assert_eq!(
+            of("one/01 - One.wav"),
+            ("Title of 01 - One.wav".to_owned(), first.clone())
+        );
+        assert_eq!(of("one/05 - One.wav"), ("One".to_owned(), first));
+        assert_eq!(of("mixed/05 - Mix.wav"), ("Mix".to_owned(), None));
     }
 
     #[test]

@@ -1150,19 +1150,17 @@ impl PlayerApp {
         let unchanged = self.library.as_ref().is_some_and(|current| {
             let current = &current.loaded;
             current.root == loaded.root
-                && current.library.tracks.len() == loaded.library.tracks.len()
+                && current.library.tracks == loaded.library.tracks
                 && current.skipped.len() == loaded.skipped.len()
-                && current
-                    .library
-                    .tracks
-                    .iter()
-                    .zip(&loaded.library.tracks)
-                    .all(|(a, b)| a.path == b.path && a.modified == b.modified)
         });
         if unchanged {
             return;
         }
         let view = Arc::new(LibraryView::new(loaded));
+        self.playback.refresh_tracks(|path| {
+            let library = &view.loaded.library;
+            library.tracks.get(place_of(library, path)?).cloned()
+        });
         keep_known(&view, &mut self.page, &mut self.history);
         self.tabs
             .for_each_parked(|tab| keep_known(&view, &mut tab.page, &mut tab.history));

@@ -18,9 +18,10 @@ use crate::library_cache;
 
 /// Shortest time between two progress messages.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
-/// When the files read so far are shown for the first time, while there is no library yet.
+/// When the files found are shown for the first time, while there is no library yet: a scan
+/// that takes less is not worth showing twice.
 #[cfg(not(test))]
-const FIRST_PART_AFTER: Duration = Duration::from_millis(400);
+const FIRST_PART_AFTER: Duration = Duration::from_millis(150);
 #[cfg(test)]
 const FIRST_PART_AFTER: Duration = Duration::ZERO;
 
@@ -51,7 +52,8 @@ impl LoadedLibrary {
 pub enum LoaderEvent {
     /// The library as saved in the cache file, shown while the folder is checked.
     Cached(LoadedLibrary),
-    /// The files read so far of a folder never scanned before, shown while the scan goes on.
+    /// Every file of a folder never scanned before, shown while the scan goes on: those not
+    /// read yet by their name and folder (see [`Step::preview`]).
     Partial(LoadedLibrary),
     /// `done` of `total` files read.
     Progress { done: usize, total: usize },
@@ -208,12 +210,12 @@ impl Job {
             }
             let (done, total) = (step.done, step.total);
             let now = Instant::now();
-            if done < total && next_part.is_some_and(|at| now >= at) {
-                let part = LoadedLibrary::from_files(root.clone(), step.files());
+            let due = next_part.is_some_and(|at| now >= at || step.folders_known);
+            if (1..total).contains(&done) && due {
+                let part = LoadedLibrary::from_files(root.clone(), &step.preview());
                 self.send(LoaderEvent::Partial(part));
-                // Each part is larger than the last: they come further and further apart, so
-                // that showing them never takes much of the scan.
-                let wait = (started.elapsed() / 2).max(now.elapsed() * 10);
+                // Further and further apart, so that showing them never takes much of the scan.
+                let wait = started.elapsed().max(now.elapsed() * 10);
                 next_part = Some(Instant::now() + wait);
             }
             let due = last_progress.is_none_or(|last| last.elapsed() >= PROGRESS_INTERVAL);
@@ -316,15 +318,12 @@ mod tests {
         let Some(LoaderEvent::Finished(loaded)) = events.last() else {
             panic!("{events:?}");
         };
-        // What was read first shows while the rest is read.
+        // Every file shows while they are read, also those that turn out to be broken.
         let part = events.iter().find_map(|event| match event {
             LoaderEvent::Partial(part) => Some(part.library.tracks.len()),
             _ => None,
         });
-        assert!(
-            part.is_some_and(|tracks| tracks < summary.tracks),
-            "{part:?}"
-        );
+        assert_eq!(part, Some(summary.tracks + summary.broken));
         assert_eq!(loaded.library.tracks.len(), summary.tracks);
         assert_eq!(loaded.skipped.len(), summary.broken);
         assert!(cache_file.exists());

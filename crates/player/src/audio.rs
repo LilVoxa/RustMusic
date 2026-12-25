@@ -1,4 +1,5 @@
-//! Sound through `rodio`, decoded by the pure-Rust Symphonia decoders.
+//! Sound, decoded by the pure-Rust Symphonia decoders (through `rodio`) and played by
+//! [`crate::sound`].
 //!
 //! The device and the decoders live on their own thread: the window only sends commands and
 //! reads a few shared values, so it never waits for the sound system, even when a device hangs
@@ -16,12 +17,17 @@ use std::time::{Duration, Instant};
 use rodio::Source;
 
 use crate::playback::{AudioOutput, OutputEvent};
+use crate::sound::{Converter, Device, Store};
 
 /// Asks the window to draw a new frame; called from other threads.
 pub type Repaint = Arc<dyn Fn() + Send + Sync>;
 
-/// How often the audio thread publishes the position while nothing else happens.
-const POSITION_INTERVAL: Duration = Duration::from_millis(100);
+/// The store of the device is filled up again when it lasts less than this.
+const REFILL_BELOW: Duration = Duration::from_millis(400);
+/// Shortest sleep of the audio thread while music plays.
+const SHORTEST_WAIT: Duration = Duration::from_millis(5);
+/// Most samples decoded at once.
+const PIECE: usize = 16_384;
 /// How long the sound device stays open while nothing sounds.
 const DEVICE_KEPT: Duration = Duration::from_secs(10);
 
@@ -37,7 +43,11 @@ enum Command {
     Pause,
     Resume,
     Stop,
-    Seek(Duration),
+    Seek {
+        position: Duration,
+        /// Counts the jumps, see [`Clock::seeks`].
+        number: u64,
+    },
     Volume(f32),
     /// Look for a device again (none was found before).
     Reconnect,
@@ -48,11 +58,28 @@ struct Shared {
     device: AtomicU8,
     /// Generation of the last file started by the window.
     generation: AtomicU64,
+    /// The position while there is no clock for the file last started or the last jump.
     position_ms: AtomicU64,
+    clock: Mutex<Option<Clock>>,
     events: Mutex<Vec<(u64, OutputEvent)>>,
 }
 
+/// Where the file being played is, read from the store of the device.
+struct Clock {
+    generation: u64,
+    /// The last jump that is part of it.
+    seeks: u64,
+    store: Arc<Store>,
+    start: u64,
+    offset: Duration,
+}
+
 impl Shared {
+    fn set_position(&self, position: Duration) {
+        let ms = u64::try_from(position.as_millis()).unwrap_or(u64::MAX);
+        self.position_ms.store(ms, Ordering::Relaxed);
+    }
+
     fn push(&self, generation: u64, event: OutputEvent) {
         self.events
             .lock()
@@ -107,6 +134,8 @@ pub fn decode_file(path: &Path, start: Duration) -> Result<DecodeReport, String>
 pub struct RodioOutput {
     commands: Sender<Command>,
     shared: Arc<Shared>,
+    /// Jumps asked for so far.
+    seeks: u64,
 }
 
 impl RodioOutput {
@@ -117,18 +146,36 @@ impl RodioOutput {
             device: AtomicU8::new(OPENING),
             generation: AtomicU64::new(0),
             position_ms: AtomicU64::new(0),
+            clock: Mutex::new(None),
             events: Mutex::new(Vec::new()),
         });
         let (commands, receiver) = mpsc::channel();
-        let thread_shared = Arc::clone(&shared);
+        let engine_shared = Arc::clone(&shared);
         let spawned = std::thread::Builder::new()
             .name("rustmusic-audio".to_owned())
-            .spawn(move || audio_thread(&receiver, &thread_shared, &repaint));
+            .spawn(move || {
+                // Made here: a device stays on the thread that opened it.
+                let engine = Engine {
+                    shared: engine_shared,
+                    repaint,
+                    device: None,
+                    started: None,
+                    parked: None,
+                    volume: 1.0,
+                    seeks: 0,
+                    silent_since: Instant::now(),
+                };
+                engine.run(&receiver);
+            });
         if let Err(error) = spawned {
             log::error!("cannot start the audio thread: {error}");
             shared.device.store(UNAVAILABLE, Ordering::Relaxed);
         }
-        Self { commands, shared }
+        Self {
+            commands,
+            shared,
+            seeks: 0,
+        }
     }
 
     fn send(&self, command: Command) {
@@ -166,9 +213,12 @@ impl AudioOutput for RodioOutput {
     }
 
     fn seek(&mut self, position: Duration) {
-        let ms = u64::try_from(position.as_millis()).unwrap_or(u64::MAX);
-        self.shared.position_ms.store(ms, Ordering::Relaxed);
-        self.send(Command::Seek(position));
+        self.seeks += 1;
+        self.shared.set_position(position);
+        self.send(Command::Seek {
+            position,
+            number: self.seeks,
+        });
     }
 
     fn set_volume(&mut self, volume: f32) {
@@ -176,7 +226,18 @@ impl AudioOutput for RodioOutput {
     }
 
     fn position(&self) -> Duration {
-        Duration::from_millis(self.shared.position_ms.load(Ordering::Relaxed))
+        let clock = self
+            .shared
+            .clock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let generation = self.shared.generation.load(Ordering::Relaxed);
+        match &*clock {
+            Some(clock) if clock.generation == generation && clock.seeks == self.seeks => {
+                clock.offset + clock.store.played_since(clock.start)
+            }
+            _ => Duration::from_millis(self.shared.position_ms.load(Ordering::Relaxed)),
+        }
     }
 
     fn reconnect(&mut self) {
@@ -207,201 +268,346 @@ impl Drop for RodioOutput {
     }
 }
 
-/// A file that was started.
+/// A file that is being played, decoded ahead into the store of the device.
 struct Started {
     path: PathBuf,
     generation: u64,
-    player: rodio::Player,
-    /// Where in the file the player began; it counts from there.
+    input: rodio::Decoder<BufReader<File>>,
+    converter: Converter,
+    /// Where in the store this file (or its part after a jump) begins, and where in the file.
+    start: u64,
     offset: Duration,
+    /// Whether the file is decoded to its end.
+    decoded: bool,
+    /// Where in the store it ends, once all of it is there.
+    end: Option<u64>,
+    /// A piece as decoded, and as the device wants it; kept to use their memory again.
+    piece: Vec<f32>,
+    ready: Vec<f32>,
 }
 
 impl Started {
-    fn position(&self) -> Duration {
-        self.offset + self.player.get_pos()
+    fn position(&self, store: &Store) -> Duration {
+        self.offset + store.played_since(self.start)
+    }
+
+    /// Decodes until the store is full or the file ends.
+    fn fill(&mut self, store: &Store) {
+        while self.end.is_none() {
+            let fits = store.room().min(self.ready.len());
+            store.write(self.ready.get(..fits).unwrap_or_default());
+            self.ready.drain(..fits);
+            if !self.ready.is_empty() {
+                return;
+            }
+            if self.decoded {
+                self.end = Some(store.end());
+            } else if !self.decode() {
+                self.converter.finish(&mut self.ready);
+                self.decoded = true;
+            }
+        }
+    }
+
+    /// Decodes the next piece of the file; false at its end.
+    fn decode(&mut self) -> bool {
+        // The first sample makes the decoder read the piece that it then describes.
+        let Some(first) = self.input.next() else {
+            return false;
+        };
+        let channels = self.input.channels().get();
+        let whole = self.input.current_span_len().unwrap_or(PIECE).min(PIECE);
+        let whole = whole.next_multiple_of(usize::from(channels));
+        self.piece.clear();
+        self.piece.push(first);
+        self.piece
+            .extend(self.input.by_ref().take(whole.saturating_sub(1)));
+        let rate = self.input.sample_rate().get();
+        self.converter
+            .convert(&self.piece, channels, rate, &mut self.ready);
+        true
     }
 }
 
-/// A paused file whose device was let go: where to go on from.
+/// A file to start, or a paused one whose device was let go: where to go on from.
 struct Parked {
     path: PathBuf,
     generation: u64,
     position: Duration,
 }
 
-/// Starts `path` at `position`; a file that cannot be decoded is reported as an event.
-fn start_file(
-    sink: &rodio::MixerDeviceSink,
-    parked: Parked,
+/// The audio thread: what it plays, and on what.
+struct Engine {
+    shared: Arc<Shared>,
+    repaint: Repaint,
+    device: Option<Device>,
+    started: Option<Started>,
+    parked: Option<Parked>,
     volume: f32,
-    shared: &Arc<Shared>,
-    repaint: &Repaint,
-) -> Option<Started> {
-    let Parked {
-        path,
-        generation,
-        position,
-    } = parked;
-    let mut decoder = match open_decoder(&path) {
-        Ok(decoder) => decoder,
-        Err(reason) => {
-            shared.push(generation, OutputEvent::Failed(reason));
-            repaint();
-            return None;
-        }
-    };
-    let mut offset = Duration::ZERO;
-    if !position.is_zero() {
-        match decoder.try_seek(position) {
-            Ok(()) => offset = position,
-            Err(error) => log::warn!("cannot go on from {position:?}: {error}"),
-        }
-    }
-    let player = rodio::Player::connect_new(sink.mixer());
-    player.set_volume(volume);
-    player.append(decoder);
-    let events = Arc::clone(shared);
-    let repaint = Arc::clone(repaint);
-    player.append(rodio::source::EmptyCallback::new(Box::new(move || {
-        events.push(generation, OutputEvent::Finished);
-        repaint();
-    })));
-    Some(Started {
-        path,
-        generation,
-        player,
-        offset,
-    })
+    /// The last jump asked for that was carried out.
+    seeks: u64,
+    /// Since when nothing sounds.
+    silent_since: Instant,
 }
 
-fn audio_thread(commands: &Receiver<Command>, shared: &Arc<Shared>, repaint: &Repaint) {
-    // The thread stays even without a device, and looks again when asked to (headphones
-    // plugged in later) or when something is started.
-    let mut device = open_device(shared, repaint);
-    let mut started: Option<Started> = None;
-    let mut parked: Option<Parked> = None;
-    let mut volume = 1.0;
-    // Since when nothing sounds.
-    let mut silent_since = Instant::now();
-    loop {
-        let sounds = started
-            .as_ref()
-            .is_some_and(|file| !file.player.is_paused() && !file.player.empty());
-        if sounds {
-            silent_since = Instant::now();
+impl Engine {
+    /// Opens the sound device unless it is open, and says in `shared` whether there is one.
+    fn open_device(&mut self) {
+        if self.device.is_some() {
+            return;
         }
-        let command = if sounds {
-            commands.recv_timeout(POSITION_INTERVAL)
-        } else if device.is_some() {
-            commands.recv_timeout(DEVICE_KEPT.saturating_sub(silent_since.elapsed()))
-        } else {
-            commands.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        match Device::open() {
+            Ok(device) => {
+                device.store.set_volume(self.volume);
+                self.device = Some(device);
+                self.shared.device.store(READY, Ordering::Relaxed);
+            }
+            Err(error) => {
+                log::warn!("no audio device: {error}");
+                self.shared.device.store(UNAVAILABLE, Ordering::Relaxed);
+            }
+        }
+        (self.repaint)();
+    }
+
+    fn sounds(&self) -> bool {
+        self.started.is_some()
+            && self
+                .device
+                .as_ref()
+                .is_some_and(|device| !device.store.is_paused())
+    }
+
+    /// Stops the file and forgets it.
+    fn stop(&mut self) {
+        self.parked = None;
+        self.started = None;
+        self.publish();
+        if let Some(device) = &self.device {
+            device.store.clear();
+        }
+    }
+
+    /// Plays the parked file; without a device it stays parked, for the next try. A file that
+    /// cannot be decoded is reported as an event.
+    fn start(&mut self, paused: bool) {
+        self.open_device();
+        let Some(device) = &self.device else {
+            return;
         };
-        match command {
-            Ok(Command::Start { path, generation }) => {
-                // Dropping the previous player stops it.
-                started = None;
-                parked = None;
-                if device.is_none() {
-                    device = open_device(shared, repaint);
+        let Some(file) = self.parked.take() else {
+            return;
+        };
+        let Parked {
+            path,
+            generation,
+            position,
+        } = file;
+        let mut input = match open_decoder(&path) {
+            Ok(input) => input,
+            Err(reason) => {
+                self.shared.push(generation, OutputEvent::Failed(reason));
+                (self.repaint)();
+                return;
+            }
+        };
+        let mut offset = Duration::ZERO;
+        if !position.is_zero() {
+            match input.try_seek(position) {
+                Ok(()) => offset = position,
+                Err(error) => log::warn!("cannot go on from {position:?}: {error}"),
+            }
+        }
+        let store = &device.store;
+        store.clear();
+        store.set_paused(paused);
+        let mut started = Started {
+            path,
+            generation,
+            input,
+            converter: device.converter(),
+            start: store.end(),
+            offset,
+            decoded: false,
+            end: None,
+            piece: Vec::new(),
+            ready: Vec::new(),
+        };
+        started.fill(store);
+        self.started = Some(started);
+        self.publish();
+    }
+
+    /// Stops the file but remembers its place.
+    fn park(&mut self) {
+        if let (Some(file), Some(device)) = (self.started.take(), &self.device) {
+            let position = file.position(&device.store);
+            self.shared.set_position(position);
+            self.parked = Some(Parked {
+                path: file.path,
+                generation: file.generation,
+                position,
+            });
+        }
+        self.publish();
+    }
+
+    fn seek(&mut self, position: Duration) {
+        if let Some(file) = &mut self.parked {
+            file.position = position;
+        } else if let (Some(file), Some(device)) = (&mut self.started, &self.device) {
+            let store = &device.store;
+            if file.decoded {
+                // Decoded to its end: a decoder does not always come back from there.
+                let paused = store.is_paused();
+                self.parked = self.started.take().map(|file| Parked {
+                    path: file.path,
+                    generation: file.generation,
+                    position,
+                });
+                self.start(paused);
+                return;
+            }
+            match file.input.try_seek(position) {
+                Ok(()) => {
+                    store.clear();
+                    file.converter.reset();
+                    file.ready.clear();
+                    file.start = store.end();
+                    file.offset = position;
+                    file.fill(store);
                 }
-                if let Some(sink) = &device {
-                    let file = Parked {
+                Err(error) => log::warn!("cannot seek: {error}"),
+            }
+        }
+        self.publish();
+    }
+
+    /// Lets the window read the position from the store.
+    fn publish(&self) {
+        let clock = match (&self.started, &self.device) {
+            (Some(file), Some(device)) => Some(Clock {
+                generation: file.generation,
+                seeks: self.seeks,
+                store: Arc::clone(&device.store),
+                start: file.start,
+                offset: file.offset,
+            }),
+            _ => None,
+        };
+        *self
+            .shared
+            .clock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = clock;
+    }
+
+    /// Keeps the store filled, and reports the end of the file.
+    fn tend(&mut self) {
+        let Some(device) = &self.device else {
+            return;
+        };
+        let store = &device.store;
+        if store.is_lost() {
+            // Unplugged or changed: go on with what there is now.
+            let plays = self.sounds();
+            self.park();
+            self.device = None;
+            if plays {
+                self.start(false);
+            }
+            return;
+        }
+        let Some(file) = &mut self.started else {
+            return;
+        };
+        if store.lasts() < REFILL_BELOW {
+            file.fill(store);
+        }
+        if file.end.is_some_and(|end| store.has_played(end)) {
+            self.shared.set_position(file.position(store));
+            self.shared.push(file.generation, OutputEvent::Finished);
+            self.started = None;
+            self.publish();
+            (self.repaint)();
+        }
+    }
+
+    /// How long the thread can sleep; `None` until the next command.
+    fn wait(&self) -> Option<Duration> {
+        let device = self.device.as_ref()?;
+        if !self.sounds() {
+            return Some(DEVICE_KEPT.saturating_sub(self.silent_since.elapsed()));
+        }
+        let left = device.store.lasts();
+        let ended = self.started.as_ref().is_some_and(|file| file.end.is_some());
+        let wait = if ended {
+            left
+        } else {
+            left.saturating_sub(REFILL_BELOW)
+        };
+        Some(wait.max(SHORTEST_WAIT))
+    }
+
+    fn run(mut self, commands: &Receiver<Command>) {
+        // The thread stays even without a device, and looks again when asked to (headphones
+        // plugged in later) or when something is started.
+        self.open_device();
+        loop {
+            self.tend();
+            if self.sounds() {
+                self.silent_since = Instant::now();
+            } else if self.device.is_some() && self.silent_since.elapsed() >= DEVICE_KEPT {
+                // An open device asks for sound a hundred times a second, also for silence.
+                self.park();
+                self.device = None;
+            }
+            let command = match self.wait() {
+                Some(wait) => commands.recv_timeout(wait),
+                None => commands.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            match command {
+                Ok(Command::Start { path, generation }) => {
+                    self.stop();
+                    self.parked = Some(Parked {
                         path,
                         generation,
                         position: Duration::ZERO,
-                    };
-                    started = start_file(sink, file, volume, shared, repaint);
+                    });
+                    self.start(false);
                 }
-            }
-            Ok(Command::Pause) => {
-                if let Some(file) = &started {
-                    file.player.pause();
-                }
-            }
-            Ok(Command::Resume) => {
-                if let Some(file) = &started {
-                    file.player.play();
-                } else if parked.is_some() {
-                    if device.is_none() {
-                        device = open_device(shared, repaint);
-                    }
-                    // Without a device the file stays parked, for the next try.
-                    if let Some(sink) = &device
-                        && let Some(file) = parked.take()
-                    {
-                        started = start_file(sink, file, volume, shared, repaint);
+                Ok(Command::Pause) => self.pause(true),
+                Ok(Command::Resume) => {
+                    if self.parked.is_some() {
+                        self.start(false);
+                    } else {
+                        self.pause(false);
                     }
                 }
-            }
-            Ok(Command::Stop) => {
-                started = None;
-                parked = None;
-            }
-            Ok(Command::Seek(position)) => {
-                if let Some(file) = &mut parked {
-                    file.position = position;
-                } else if let Some(file) = &mut started {
-                    if let Err(error) = file.player.try_seek(position) {
-                        log::warn!("cannot seek: {error}");
+                Ok(Command::Stop) => self.stop(),
+                Ok(Command::Seek { position, number }) => {
+                    self.seeks = number;
+                    self.seek(position);
+                }
+                Ok(Command::Volume(level)) => {
+                    self.volume = level;
+                    if let Some(device) = &self.device {
+                        device.store.set_volume(level);
                     }
-                    // The player now counts from the start of the file (also when it could not
-                    // seek: it takes the place asked for either way).
-                    file.offset = Duration::ZERO;
                 }
-            }
-            Ok(Command::Volume(level)) => {
-                volume = level;
-                if let Some(file) = &started {
-                    file.player.set_volume(level);
-                }
-            }
-            Ok(Command::Reconnect) => {
-                if device.is_none() {
-                    device = open_device(shared, repaint);
-                }
-            }
-            Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
-            Err(RecvTimeoutError::Timeout) => {
-                if !sounds && silent_since.elapsed() >= DEVICE_KEPT {
-                    // An open device asks for sound a hundred times a second, also for silence.
-                    if let Some(file) = started.take()
-                        && !file.player.empty()
-                    {
-                        parked = Some(Parked {
-                            position: file.position(),
-                            path: file.path,
-                            generation: file.generation,
-                        });
-                    }
-                    device = None;
-                }
+                Ok(Command::Reconnect) => self.open_device(),
+                Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {}
             }
         }
-        if let Some(file) = &started {
-            let ms = u64::try_from(file.position().as_millis()).unwrap_or(u64::MAX);
-            shared.position_ms.store(ms, Ordering::Relaxed);
+        // Leaving drops the device, which stops the sound.
+    }
+
+    fn pause(&self, paused: bool) {
+        if let Some(device) = &self.device {
+            device.store.set_paused(paused);
         }
     }
-    // Leaving drops the player and the device, which stops the sound.
-}
-
-/// Opens the default sound device, and says in `shared` whether there is one.
-fn open_device(shared: &Shared, repaint: &Repaint) -> Option<rodio::MixerDeviceSink> {
-    let opened = match rodio::DeviceSinkBuilder::open_default_sink() {
-        Ok(mut device) => {
-            device.log_on_drop(false);
-            shared.device.store(READY, Ordering::Relaxed);
-            Some(device)
-        }
-        Err(error) => {
-            log::warn!("no audio device: {error}");
-            shared.device.store(UNAVAILABLE, Ordering::Relaxed);
-            None
-        }
-    };
-    repaint();
-    opened
 }
 
 #[cfg(test)]
@@ -481,6 +687,49 @@ mod tests {
         assert!(later < paused + Duration::from_millis(1500), "{later:?}");
         assert!(output.is_available());
         assert_eq!(output.poll_event(), None);
+    }
+
+    /// Needs a sound device (it plays silence).
+    #[test]
+    #[ignore = "needs a sound device and takes 5 seconds"]
+    fn a_file_plays_to_its_end_also_after_jumps() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tone.wav");
+        write_tone(&path, 44_100, 3);
+        let mut output = RodioOutput::open(Arc::new(|| {}));
+        output.set_volume(0.0);
+        output.start(&path);
+        std::thread::sleep(Duration::from_millis(700));
+        let position = output.position().as_millis();
+        assert!((350..=900).contains(&position), "{position}");
+        assert_eq!(output.poll_event(), None);
+        output.pause();
+        std::thread::sleep(Duration::from_millis(100));
+        let paused = output.position();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(output.position(), paused);
+
+        // Near the end everything is decoded; a jump back still works, and stays paused.
+        output.seek(Duration::from_millis(2500));
+        output.seek(Duration::from_millis(500));
+        assert_eq!(output.position(), Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(output.position(), Duration::from_millis(500));
+        output.resume();
+        std::thread::sleep(Duration::from_millis(500));
+        let position = output.position().as_millis();
+        assert!((800..=1100).contains(&position), "{position}");
+        output.seek(Duration::from_millis(2600));
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(output.poll_event(), None);
+        std::thread::sleep(Duration::from_millis(450));
+        assert_eq!(output.poll_event(), Some(OutputEvent::Finished));
+        let end = output.position().as_millis();
+        assert!((2990..=3010).contains(&end), "{end}");
+
+        output.start(&dir.path().join("missing.wav"));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(matches!(output.poll_event(), Some(OutputEvent::Failed(_))));
     }
 
     #[test]

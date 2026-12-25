@@ -19,8 +19,11 @@ numbers cover.
 
 ### Changed
 
-- The first scan of a music folder reads several files at once: 10,000 new songs in 5.5 seconds
-  instead of 47 on the test PC. The first songs show after half a second, while the rest is read.
+- The first scan of a music folder reads several files at once: 10,000 new songs in 5.2 seconds
+  instead of 47 on the test PC. All of them show and play after 0.3 seconds, by file name; their
+  albums follow after about a second, and the rest as it is read.
+- Music is decoded a second ahead: playing CD-quality music takes about half the processor time,
+  a slow disk is not heard, and a sound device that is unplugged is replaced by the one there is.
 - Checking 10,000 songs at the next start takes 0.07 seconds, and a search of them 0.0002.
 - The library takes a third less memory: each artist, album and genre name is held once.
 - The sound device is let go when nothing has played for 10 seconds, so that a paused player uses

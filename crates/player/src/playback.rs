@@ -111,6 +111,11 @@ impl Playback {
         &self.queue
     }
 
+    /// Shows the tracks of the queue as they are in a library read since, by path.
+    pub fn refresh_tracks(&mut self, find: impl Fn(&str) -> Option<Arc<Track>>) {
+        self.queue.refresh(|track| find(&track.path));
+    }
+
     /// The current track, playing, paused or stopped.
     pub fn current(&self) -> Option<&Arc<Track>> {
         self.queue.current()

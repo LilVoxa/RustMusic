@@ -232,6 +232,16 @@ impl<T> Queue<T> {
         self.position = Some(0);
     }
 
+    /// Replaces the items that `newer` has a newer form of; nothing else about the queue
+    /// changes.
+    pub fn refresh(&mut self, newer: impl Fn(&T) -> Option<T>) {
+        for item in &mut self.items {
+            if let Some(newer) = newer(item) {
+                *item = newer;
+            }
+        }
+    }
+
     /// The current item.
     pub fn current(&self) -> Option<&T> {
         self.items.get(self.current_list_index()?)
@@ -916,6 +926,17 @@ mod tests {
         assert!(upcoming(&plain).is_empty());
         plain.restore(vec!["a", "b"], vec![0, 1], Some(7));
         assert_eq!(plain.current(), None, "a position past the end");
+    }
+
+    #[test]
+    fn refreshed_items_keep_their_places() {
+        let mut queue = queue_with_shuffle(&["a", "b", "c", "d"], 2);
+        let (before, revision) = (queue.parts().1.to_vec(), queue.revision());
+        queue.refresh(|item| (*item != "b").then_some("new"));
+        assert_eq!(queue.parts().0, ["new", "b", "new", "new"]);
+        assert_eq!(queue.parts().1, before);
+        assert_eq!(queue.current(), Some(&"new"));
+        assert_eq!(queue.revision(), revision);
     }
 
     #[test]
