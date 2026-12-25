@@ -73,7 +73,7 @@ impl JobHandle {
             }
             #[cfg(unix)]
             if let Some(pgid) = state.pgid {
-                signal_group("-KILL", pgid);
+                signal_group(libc::SIGKILL, pgid);
             }
             if let Some(child) = state.child.as_mut() {
                 let _ = child.kill();
@@ -263,9 +263,9 @@ pub fn spawn_into(
         let left = waiter.state.lock().ok().and_then(|mut s| s.pgid.take());
         #[cfg(unix)]
         if let Some(pgid) = left
-            && signal_group("-KILL", pgid)
+            && signal_group(libc::SIGKILL, pgid)
         {
-            wait_until_gone(|| !signal_group("-0", pgid));
+            wait_until_gone(|| !signal_group(0, pgid));
         }
         for reader in readers {
             let _ = reader.join();
@@ -283,21 +283,18 @@ fn wait_until_gone(gone: impl Fn() -> bool) {
     }
 }
 
-/// Sends a signal to every process of a group; whether there was one to get it.
+/// Sends a signal to every process of a group (0 only asks); whether there was one to get it.
+///
+/// Not through the `kill` program: the one of Ubuntu 22.04 (procps 3.3.17) reads the group in
+/// `kill -KILL -1234` as 0, its own group, and so ended RustMusic itself.
 #[cfg(unix)]
-fn signal_group(signal: &str, pgid: u32) -> bool {
-    let group = format!("-{pgid}");
-    let sent = |args: &[&str]| {
-        Command::new("kill")
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
-    };
-    // Not every system's `kill` knows the `--` before a group, and some need it.
-    sent(&[signal, "--", &group]) || sent(&[signal, &group])
+fn signal_group(signal: libc::c_int, pgid: u32) -> bool {
+    match libc::pid_t::try_from(pgid) {
+        // 0 and 1 would stand for our own group and for every process.
+        // SAFETY: `killpg` takes two numbers and touches no memory of ours.
+        Ok(group) if group > 1 => unsafe { libc::killpg(group, signal) == 0 },
+        _ => false,
+    }
 }
 
 /// Reads until `\n` or `\r`, storing at most `limit` bytes in `out` and discarding any overflow.

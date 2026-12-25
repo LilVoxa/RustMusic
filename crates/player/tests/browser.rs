@@ -89,6 +89,28 @@ fn a_run_is_over_only_once_everything_it_started_is_gone() {
     }
 }
 
+/// The usual end of a run. Looking for leftovers must then end nothing else: on Ubuntu 22.04 it
+/// once ended RustMusic itself.
+#[test]
+fn a_run_that_left_nothing_behind_ends_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    for _ in 0..3 {
+        let (program, args) = if cfg!(windows) {
+            ("cmd", ["/C", "exit 0"])
+        } else {
+            ("sh", ["-c", "exit 0"])
+        };
+        let spec = Spec {
+            program: PathBuf::from(program),
+            args: args.map(str::to_owned).to_vec(),
+            env: Vec::new(),
+            cwd: dir.path().to_path_buf(),
+            browser: None,
+        };
+        assert_eq!(wait_for_exit(&start(&JobHandle::detached(), spec)), Ok(0));
+    }
+}
+
 #[test]
 fn a_cancelled_run_leaves_nothing_behind_either() {
     let dir = tempfile::tempdir().unwrap();

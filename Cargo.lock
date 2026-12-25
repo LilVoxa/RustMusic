@@ -1998,6 +1998,7 @@ version = "1.0.4"
 dependencies = [
  "aes-gcm",
  "httpdate",
+ "libc",
  "metaflac",
  "pollster 1.0.3",
  "reqwest 0.12.28",
