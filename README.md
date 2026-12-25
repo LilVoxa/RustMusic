@@ -330,7 +330,7 @@ RustMusic.app/Contents/MacOS/rustmusic --server        # macOS
 .\RustMusic-<version>-windows-x64.exe --server         # Windows
 ```
 
-It logs `RustMusic 0.1.2 listening on http://127.0.0.1:8080` and runs until you stop it. No
+It logs `RustMusic 0.1.0 listening on http://127.0.0.1:8080` and runs until you stop it. No
 setting is required. Then:
 
 ```sh
@@ -345,7 +345,7 @@ and `/stream` (the audio file).
 | Route          | Parameters                           | Answer                                                         |
 | -------------- | ------------------------------------ | -------------------------------------------------------------- |
 | `/`            | none                                 | A welcome message and the version.                             |
-| `/health`      | none                                 | `{"status": "ok", "version": "0.1.2", "online": true}`         |
+| `/health`      | none                                 | `{"status": "ok", "version": "0.1.0", "online": true}`         |
 | `/tracks`      | `path`: folder                       | The folder's tracks, and the files that could not be read.     |
 | `/albums`      | `path`: folder                       | The same, grouped by album.                                    |
 | `/artists`     | `path`: folder                       | The same, grouped by artist.                                   |
